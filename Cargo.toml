@@ -1,0 +1,30 @@
+[package]
+name = "folderhelm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "FolderHelm：Windows 檔案總管技術原型（唯讀）"
+publish = false
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+gpui = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c" }
+unicode-segmentation = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[dev-dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c", features = ["test-support"] }
