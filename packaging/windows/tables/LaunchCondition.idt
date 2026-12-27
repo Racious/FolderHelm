@@ -1,0 +1,6 @@
+Condition	Description
+s255	l255
+950	LaunchCondition	Condition
+Installed OR NOT ALLUSERS	FolderHelm 只能安裝給目前的使用者，請不要指定 ALLUSERS。
+Installed OR NOT NEWERFOUND	已安裝較新的 FolderHelm，不能改裝舊版。
+Installed OR NOT SAMEFOUND	已安裝相同版本的 FolderHelm。如需重新安裝，請先解除安裝。

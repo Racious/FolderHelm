@@ -1,0 +1,4 @@
+File_	Options	HashPart1	HashPart2	HashPart3	HashPart4
+s72	i2	i4	i4	i4	i4
+MsiFileHash	File_
+FolderHelmExe	0	{{Hash1}}	{{Hash2}}	{{Hash3}}	{{Hash4}}

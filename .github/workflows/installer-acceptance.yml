@@ -1,0 +1,84 @@
+# 隔離實裝驗收：在一次性的執行機上建立臨時標準使用者，實際安裝、升級與解除安裝測試包。
+#
+# 分成兩個工作，各用一部執行機：windows 驗收安裝程式本身，通過後 handoff 才驗收程式自己的更新交接與清理。
+#
+# 只能手動啟動，沒有輸入。不使用密鑰或正式環境，不上傳成品，也不發布。範圍與限制見 README「隔離驗收清單」。
+name: installer-acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-acceptance
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    # run.ps1 會再核對一次，並檢查執行機本身。
+    if: github.repository == 'Racious/FolderHelm' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      # 執行機預設會把換行改成 CRLF。取出的內容必須與儲存庫相同。
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    defaults:
+      run:
+        # 建立帳號的指令需要 Windows PowerShell 5.1。
+        shell: powershell
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: 安裝 Rust 1.95.0
+        run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+        timeout-minutes: 10
+      - name: 模擬測試
+        run: .\packaging\windows\acceptance\test.ps1
+        timeout-minutes: 5
+      - name: 建置測試包並以標準使用者實裝
+        run: .\packaging\windows\acceptance\run.ps1 -Execute
+        timeout-minutes: 100
+
+  handoff:
+    needs: windows
+    if: github.repository == 'Racious/FolderHelm' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      # 執行機預設會把換行改成 CRLF。取出的內容必須與儲存庫相同。
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    defaults:
+      run:
+        # 建立帳號的指令需要 Windows PowerShell 5.1。
+        shell: powershell
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # https://github.com/actions/setup-node/releases/tag/v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 安裝 Rust 1.95.0
+        run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+        timeout-minutes: 10
+      - name: 模擬測試
+        run: .\packaging\windows\acceptance\handoff-test.ps1
+        timeout-minutes: 10
+      - name: 建置測試包並由標準使用者的安裝版自行更新
+        run: .\packaging\windows\acceptance\run.ps1 -Execute -Handoff
+        timeout-minutes: 100

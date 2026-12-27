@@ -1,0 +1,5 @@
+Component	ComponentId	Directory_	Attributes	Condition	KeyPath
+s72	S38	s72	i2	S255	S72
+Component	Component
+MainExecutable	{26168EA0-AEC5-4C03-9E6B-397DC526D647}	InstallFolder	256		FolderHelmExe
+StartMenuShortcut	{E5BEAA88-E3E9-40A6-942E-F9E87C0BEF37}	ProgramMenuFolder	260		StartMenuShortcut

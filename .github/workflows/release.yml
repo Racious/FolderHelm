@@ -1,0 +1,184 @@
+# 發行：推送正式 tag 後，在雲端打包、簽署更新清單，並建立草稿。不會自動公開，見 README「發行」。
+#
+# 分成四個工作，各用一部新的執行機，權限互不相同：
+#   check  唯讀。核對 tag、版本、開關、更新說明、核准與自動驗證，任何一項不符就到此為止
+#   build  唯讀。只有這裡執行相依套件的程式碼，因此拿不到任何密鑰或寫入權限
+#   sign   唯讀，使用 folderhelm-release 環境。私鑰只交給簽署的那一個步驟
+#   draft  可以寫入發行，但拿不到私鑰。建立草稿後全部下載回來核對
+#
+# 簽署的是更新清單，不是 Windows 的程式碼簽章。
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+  # 執行機預設會把換行改成 CRLF。取出的內容必須與儲存庫相同。
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
+# tag 與其他工作的輸出一律經由環境變數交給腳本，不直接寫進指令。
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  check:
+    if: github.repository == 'Racious/FolderHelm' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # 讀取 verify 的結果。
+      actions: read
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          # 需要 main 的歷史，才能確認 tag 在 main 上。
+          fetch-depth: 0
+      # https://github.com/actions/setup-node/releases/tag/v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 核對來源與內容
+        run: node packaging/windows/release.mjs check
+      - name: 核對自動驗證的結果
+        run: node packaging/windows/release.mjs evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  build:
+    needs: check
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      asset: ${{ steps.package.outputs.asset }}
+      size: ${{ steps.package.outputs.size }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      payload_size: ${{ steps.package.outputs.payload_size }}
+      payload_sha256: ${{ steps.package.outputs.payload_sha256 }}
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # https://github.com/actions/setup-node/releases/tag/v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 核對來源與內容
+        run: node packaging/windows/release.mjs check
+      - name: 安裝 Rust 1.95.0
+        run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+        timeout-minutes: 10
+      - name: 正式建置與打包
+        id: package
+        run: .\packaging\windows\release.ps1 -Tag $env:GITHUB_REF_NAME -BuildTo "$env:RUNNER_TEMP\package"
+        timeout-minutes: 75
+      # 只供這次執行的後續工作與發布後的指紋核對，不是發行檔。名稱含執行次數，重跑時不會取到前一次的內容。
+      # https://github.com/actions/upload-artifact/releases/tag/v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: internal-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package
+          if-no-files-found: error
+          retention-days: 30
+
+  sign:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    environment: folderhelm-release
+    permissions:
+      contents: read
+    outputs:
+      signature: ${{ steps.signature.outputs.signature }}
+    env:
+      FH_ASSET: ${{ needs.build.outputs.asset }}
+      FH_SIZE: ${{ needs.build.outputs.size }}
+      FH_SHA256: ${{ needs.build.outputs.sha256 }}
+      FH_PAYLOAD_SIZE: ${{ needs.build.outputs.payload_size }}
+      FH_PAYLOAD_SHA256: ${{ needs.build.outputs.payload_sha256 }}
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # https://github.com/actions/setup-node/releases/tag/v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      # https://github.com/actions/download-artifact/releases/tag/v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: internal-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package
+      - name: 核對來源與內容
+        run: node packaging/windows/release.mjs check
+      - name: 核對套件與候選指紋
+        run: .\packaging\windows\release.ps1 -Tag $env:GITHUB_REF_NAME -Package "$env:RUNNER_TEMP\package\$env:FH_ASSET" -Payload "$env:RUNNER_TEMP\package\folderhelm.exe" -Size $env:FH_SIZE -SHA256 $env:FH_SHA256 -PayloadSize $env:FH_PAYLOAD_SIZE -PayloadSHA256 $env:FH_PAYLOAD_SHA256
+      - name: 簽署更新清單
+        run: node packaging/windows/sign-update.mjs --tag $env:GITHUB_REF_NAME --package "$env:RUNNER_TEMP\package\$env:FH_ASSET" --payload "$env:RUNNER_TEMP\package\folderhelm.exe" --size $env:FH_SIZE --sha256 $env:FH_SHA256 --out "$env:RUNNER_TEMP\signed"
+        env:
+          FOLDERHELM_UPDATE_ED25519_PKCS8_B64: ${{ secrets.FOLDERHELM_UPDATE_ED25519_PKCS8_B64 }}
+      - name: 以內建公鑰核對
+        run: node packaging/windows/verify-update.mjs --tag $env:GITHUB_REF_NAME --folder "$env:RUNNER_TEMP\signed"
+      - name: 交出簽章
+        id: signature
+        run: node packaging/windows/release.mjs signature --folder "$env:RUNNER_TEMP\signed"
+
+  draft:
+    needs: [build, sign]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      FH_ASSET: ${{ needs.build.outputs.asset }}
+      FH_SIZE: ${{ needs.build.outputs.size }}
+      FH_SHA256: ${{ needs.build.outputs.sha256 }}
+      FH_PAYLOAD_SIZE: ${{ needs.build.outputs.payload_size }}
+      FH_PAYLOAD_SHA256: ${{ needs.build.outputs.payload_sha256 }}
+      FH_SIGNATURE: ${{ needs.sign.outputs.signature }}
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # https://github.com/actions/setup-node/releases/tag/v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      # https://github.com/actions/download-artifact/releases/tag/v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: internal-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package
+      - name: 建立草稿並下載核對
+        run: node packaging/windows/release.mjs draft --package "$env:RUNNER_TEMP\package\$env:FH_ASSET" --signature $env:FH_SIGNATURE --size $env:FH_SIZE --sha256 $env:FH_SHA256 --out "$env:RUNNER_TEMP\release"
+        timeout-minutes: 35
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: 以下載的套件核對候選指紋
+        run: .\packaging\windows\release.ps1 -Tag $env:GITHUB_REF_NAME -Package "$env:RUNNER_TEMP\release\download\$env:FH_ASSET" -Payload "$env:RUNNER_TEMP\package\folderhelm.exe" -Size $env:FH_SIZE -SHA256 $env:FH_SHA256 -PayloadSize $env:FH_PAYLOAD_SIZE -PayloadSHA256 $env:FH_PAYLOAD_SHA256

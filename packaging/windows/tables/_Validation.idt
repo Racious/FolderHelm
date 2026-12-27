@@ -1,0 +1,92 @@
+Table	Column	Nullable	MinValue	MaxValue	KeyTable	KeyColumn	Category	Set	Description
+s32	s32	s4	I4	I4	S255	I2	S32	S255	S255
+_Validation	Table	Column
+Property	Property	N					Identifier		
+Property	Value	N					Text		
+Directory	Directory	N					Identifier		
+Directory	Directory_Parent	Y			Directory	1	Identifier		
+Directory	DefaultDir	N					DefaultDir		
+Component	Component	N					Identifier		
+Component	ComponentId	Y					Guid		
+Component	Directory_	N			Directory	1	Identifier		
+Component	Attributes	N	0	511					
+Component	Condition	Y					Condition		
+Component	KeyPath	Y			File;Registry	1	Identifier		
+Feature	Feature	N					Identifier		
+Feature	Feature_Parent	Y			Feature	1	Identifier		
+Feature	Title	Y					Text		
+Feature	Description	Y					Text		
+Feature	Display	Y	0	32767					
+Feature	Level	N	0	32767					
+Feature	Directory_	Y			Directory	1	UpperCase		
+Feature	Attributes	N	0	63					
+FeatureComponents	Feature_	N			Feature	1	Identifier		
+FeatureComponents	Component_	N			Component	1	Identifier		
+File	File	N					Identifier		
+File	Component_	N			Component	1	Identifier		
+File	FileName	N					Filename		
+File	FileSize	N	0	2147483647					
+File	Version	Y			File	1	Version		
+File	Language	Y					Language		
+File	Attributes	Y	0	32767					
+File	Sequence	N	1	32767					
+MsiFileHash	File_	N			File	1	Identifier		
+MsiFileHash	Options	N	0	32767					
+MsiFileHash	HashPart1	N							
+MsiFileHash	HashPart2	N							
+MsiFileHash	HashPart3	N							
+MsiFileHash	HashPart4	N							
+Media	DiskId	N	1	32767					
+Media	LastSequence	N	0	32767					
+Media	DiskPrompt	Y					Text		
+Media	Cabinet	Y					Cabinet		
+Media	VolumeLabel	Y					Text		
+Media	Source	Y					Property		
+Shortcut	Shortcut	N					Identifier		
+Shortcut	Directory_	N			Directory	1	Identifier		
+Shortcut	Name	N					Filename		
+Shortcut	Component_	N			Component	1	Identifier		
+Shortcut	Target	N					Shortcut		
+Shortcut	Arguments	Y					Formatted		
+Shortcut	Description	Y					Text		
+Shortcut	Hotkey	Y	0	32767					
+Shortcut	Icon_	Y					Identifier		
+Shortcut	IconIndex	Y	-32767	32767					
+Shortcut	ShowCmd	Y						1;3;7	
+Shortcut	WkDir	Y					Identifier		
+Registry	Registry	N					Identifier		
+Registry	Root	N	-1	3					
+Registry	Key	N					RegPath		
+Registry	Name	Y					Formatted		
+Registry	Value	Y					Formatted		
+Registry	Component_	N			Component	1	Identifier		
+RemoveFile	FileKey	N					Identifier		
+RemoveFile	Component_	N			Component	1	Identifier		
+RemoveFile	FileName	Y					WildCardFilename		
+RemoveFile	DirProperty	N					Identifier		
+RemoveFile	InstallMode	N						1;2;3	
+Upgrade	UpgradeCode	N					Guid		
+Upgrade	VersionMin	Y					Text		
+Upgrade	VersionMax	Y					Text		
+Upgrade	Language	Y					Language		
+Upgrade	Attributes	N	0	2147483647					
+Upgrade	Remove	Y					Formatted		
+Upgrade	ActionProperty	N					UpperCase		
+LaunchCondition	Condition	N					Condition		
+LaunchCondition	Description	N					Formatted		
+InstallUISequence	Action	N					Identifier		
+InstallUISequence	Condition	Y					Condition		
+InstallUISequence	Sequence	Y	-4	32767					
+InstallExecuteSequence	Action	N					Identifier		
+InstallExecuteSequence	Condition	Y					Condition		
+InstallExecuteSequence	Sequence	Y	-4	32767					
+_Validation	Table	N					Identifier		
+_Validation	Column	N					Identifier		
+_Validation	Nullable	N						Y;N	
+_Validation	MinValue	Y	-2147483647	2147483647					
+_Validation	MaxValue	Y	-2147483647	2147483647					
+_Validation	KeyTable	Y					Identifier		
+_Validation	KeyColumn	Y	1	32					
+_Validation	Category	Y					Text		
+_Validation	Set	Y					Text		
+_Validation	Description	Y					Text		

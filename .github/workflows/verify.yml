@@ -1,0 +1,76 @@
+# 自動驗證。只讀取原始碼：不使用任何密鑰或正式環境，不上傳成品，不發布，也不安裝套件。
+#
+# 執行機是以系統管理員身分登入的 Windows Server，因此這裡通過不代表一般使用者的安裝與更新已驗收，
+# 見 README「隔離驗收清單」。
+name: verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      # 執行機預設會把換行改成 CRLF。取出的內容必須與儲存庫相同。
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    defaults:
+      run:
+        # 與 README 的指令相同，使用 Windows PowerShell 5.1。每一步只有一個指令，失敗才不會被後面的指令蓋過。
+        shell: powershell
+    steps:
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # https://github.com/actions/setup-node/releases/tag/v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 安裝 Rust 1.95.0
+        run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt --no-self-update
+        timeout-minutes: 10
+      - name: 格式
+        run: cargo fmt --all -- --check
+      - name: 編譯檢查
+        run: cargo check --locked
+        timeout-minutes: 45
+      - name: Rust 測試與跨語言驗簽
+        run: cargo test --locked
+        timeout-minutes: 60
+      - name: 除錯建置
+        run: cargo build --locked
+        timeout-minutes: 45
+      - name: 正式建置
+        run: cargo build --release --locked
+        timeout-minutes: 60
+      - name: 打包測試
+        run: .\packaging\windows\test.ps1
+        timeout-minutes: 10
+      - name: 候選指紋測試
+        run: .\packaging\windows\test-assistant-fingerprint.ps1
+        timeout-minutes: 10
+      - name: 簽署測試（臨時金鑰）
+        run: node packaging/windows/test-sign-update.mjs
+        timeout-minutes: 10
+      - name: 發行套件測試
+        run: .\packaging\windows\test-release.ps1
+        timeout-minutes: 10
+      - name: 發行檢查與草稿測試（不連線）
+        run: node packaging/windows/test-release.mjs
+        timeout-minutes: 10

@@ -8,18 +8,30 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+ed25519-dalek = "2"
 futures = "0.3"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 unicode-segmentation = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -28,3 +40,8 @@ windows = { version = "0.61", features = [
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c", features = ["test-support"] }
+
+# 開啟真實視窗的人工驗證工具；一般測試時立即結束。
+[[test]]
+name = "update_window"
+harness = false

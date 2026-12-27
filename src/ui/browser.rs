@@ -16,8 +16,10 @@ use gpui::{
 };
 
 use super::{
+    settings,
     text_input::{TextInput, TextInputEvent},
     theme::{self, icon},
+    update::Updater,
 };
 use crate::{
     cli::Location,
@@ -46,6 +48,7 @@ actions!(
         FocusFilter,
         FocusNext,
         FocusPrevious,
+        OpenSettings,
     ]
 );
 
@@ -72,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-l", FocusPath, browser),
         KeyBinding::new("alt-d", FocusPath, browser),
         KeyBinding::new("ctrl-f", FocusFilter, browser),
+        KeyBinding::new("ctrl-,", OpenSettings, browser),
         KeyBinding::new("tab", FocusNext, browser),
         KeyBinding::new("shift-tab", FocusPrevious, browser),
     ]);
@@ -128,6 +132,8 @@ pub struct Browser {
     sort_task: Task<()>,
     timings: LoadTimings,
     max_rows_built: usize,
+    /// 沒有更新功能的模式為 `None`，此時不顯示設定入口。
+    updater: Option<Entity<Updater>>,
 }
 
 impl Drop for Browser {
@@ -175,9 +181,21 @@ impl Browser {
             sort_task: Task::ready(()),
             timings: LoadTimings::start(),
             max_rows_built: 0,
+            updater: None,
         };
         this.load(cx);
         this
+    }
+
+    pub fn set_updater(&mut self, updater: Entity<Updater>, cx: &mut Context<Self>) {
+        self.updater = Some(updater);
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(updater) = &self.updater {
+            settings::open(updater, cx);
+        }
     }
 
     pub fn listing(&self) -> &Listing {
@@ -675,6 +693,13 @@ impl Browser {
                             .child(self.filter_input.clone()),
                     ),
             )
+            .when(self.updater.is_some(), |bar| {
+                bar.child(
+                    tool_button("settings", icon::SETTINGS, "設定", true)
+                        .debug_selector(|| "open-settings".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                )
+            })
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1051,6 +1076,7 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 window.focus(&this.filter_input.focus_handle(cx), cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

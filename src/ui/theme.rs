@@ -16,6 +16,7 @@ pub mod icon {
     pub const UP: &str = "\u{E74A}";
     pub const REFRESH: &str = "\u{E72C}";
     pub const SEARCH: &str = "\u{E721}";
+    pub const SETTINGS: &str = "\u{E713}";
     pub const FILE: &str = "\u{E7C3}";
     pub const DRIVE: &str = "\u{EDA2}";
 }

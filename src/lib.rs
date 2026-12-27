@@ -8,3 +8,4 @@ pub mod listing;
 pub mod ole_drag;
 pub mod paths;
 pub mod ui;
+pub mod update;

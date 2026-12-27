@@ -1,0 +1,6 @@
+UpgradeCode	VersionMin	VersionMax	Language	Attributes	Remove	ActionProperty
+s38	S20	S20	S255	i4	S255	s72
+Upgrade	UpgradeCode	VersionMin	VersionMax	Language	Attributes
+{3C13EFFA-8184-4503-BB56-F4DB6BA31CFA}	0.0.0	{{Version}}		256		OLDERFOUND
+{3C13EFFA-8184-4503-BB56-F4DB6BA31CFA}	{{Version}}	{{Version}}		770		SAMEFOUND
+{3C13EFFA-8184-4503-BB56-F4DB6BA31CFA}	{{Version}}			2		NEWERFOUND
