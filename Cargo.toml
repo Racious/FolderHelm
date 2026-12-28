@@ -10,8 +10,9 @@ publish = false
 anyhow = "1"
 ed25519-dalek = "2"
 futures = "0.3"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c" }
+# profiler 供 `--measure` 讀取每一幀的時間。
+gpui = { git = "https://github.com/zed-industries/zed", rev = "ac5af8b9e1ea3f7922fbabefe409c05b8766135c", features = ["profiler"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ac5af8b9e1ea3f7922fbabefe409c05b8766135c" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -39,7 +40,7 @@ windows = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "b962c0ab00b3d368503d8cd4000a6de2895b535c", features = ["test-support"] }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "ac5af8b9e1ea3f7922fbabefe409c05b8766135c", features = ["test-support"] }
 
 # 開啟真實視窗的人工驗證工具；一般測試時立即結束。
 [[test]]

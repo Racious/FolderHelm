@@ -29,7 +29,7 @@ pub fn start(window: WindowHandle<Browser>, cx: &mut App) {
 }
 
 async fn run(window: WindowHandle<Browser>, cx: &mut AsyncApp) -> anyhow::Result<()> {
-    profiler::set_frame_trace_enabled(true);
+    let _ = profiler::set_trace_enabled(true);
     let mode = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -53,8 +53,7 @@ async fn run(window: WindowHandle<Browser>, cx: &mut AsyncApp) -> anyhow::Result
         let first = timings.first_batch.or(timings.loaded);
         if let Some(first) = first {
             first_batch.push(first - timings.started);
-            let drawn = frames
-                .collect_unseen()
+            let drawn = collect_draws(&mut frames)
                 .into_iter()
                 .find(|frame| frame.draw_start >= first);
             first_frame.extend(drawn.map(|frame| frame.draw_end - timings.started));
@@ -95,6 +94,17 @@ enum Pattern {
     Wheel,
 }
 
+/// 只取繪製的紀錄，略過呈現的紀錄。
+fn collect_draws(frames: &mut profiler::FrameTimingCollector) -> Vec<profiler::FrameTiming> {
+    let events = frames.collect_unseen().into_iter();
+    events
+        .filter_map(|event| match event {
+            profiler::FrameEvent::Draw(timing) => Some(timing),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn measure_scroll(
     window: WindowHandle<Browser>,
     pattern: Pattern,
@@ -109,7 +119,7 @@ async fn measure_scroll(
     })?;
     finished.await?;
     let active_after = window.update(cx, |_, window, _| window.is_window_active())?;
-    let frames = frames.collect_unseen();
+    let frames = collect_draws(&mut frames);
     let name = match pattern {
         Pattern::Sweep => "由頂端均勻掃到底端",
         Pattern::Wheel => "每幀前進 3 列",

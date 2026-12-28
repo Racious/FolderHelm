@@ -9,11 +9,11 @@ Windows 檔案總管技術原型，v0.1.0。以 Rust 與上游 GPUI 製作，**�
 | 作業系統 | Windows 10／11 x64（實測機為 Windows 11 Pro 10.0.26300） |
 | Rust | stable-x86_64-pc-windows-msvc，rustc／cargo 1.95.0 |
 | 建置工具 | Visual Studio C++ Build Tools 與 Windows SDK |
-| GPUI | zed-industries/zed `b962c0ab00b3d368503d8cd4000a6de2895b535c`（v1.15.1） |
+| GPUI | zed-industries/zed `ac5af8b9e1ea3f7922fbabefe409c05b8766135c`（2026-09-01 的 main） |
 
-GPUI 固定在上述官方 commit，未使用第三方 fork。crates.io 的 `gpui 0.3.0` 用到 1.95.0 尚未穩定的 `trim_prefix_suffix`，無法以本專案指定的工具鏈編譯；上游 v1.16.1 也已改用 1.97.1，因此取工具鏈標示為 1.95.0 的 v1.15.1。
+GPUI 固定在上述官方 commit，未使用第三方 fork。這是上游把 `zlog`、`ztracing`、`ztracing_macro` 由 GPL-3.0-or-later 改為 Apache-2.0 的合併（[zed#63573](https://github.com/zed-industries/zed/pull/63573)）；較早的版本會帶入 GPL 相依，**不要往回移**。上游在這個 commit 標示的工具鏈是 1.97.1，本專案實測可用 1.95.0 編譯，但上游不保證；crates.io 的 `gpui 0.3.0` 用到 1.95.0 尚未穩定的功能，須先升級工具鏈。
 
-GPUI 本身為 Apache-2.0，但這個 commit 的相依含 GPL-3.0-or-later 的 `zlog`、`ztracing`、`ztracing_macro`。**對外散布執行檔前必須先處理授權問題**；升級工具鏈並改用 `gpui 0.3.0` 是可行方向。相依的盤點與未決事項見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+依目前鎖定的版本盤點，相依中沒有 GPL 套件。**對外散布執行檔前仍須處理其餘授權事項**，包括 FolderHelm 本身的授權與第三方聲明的提供方式，見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## 建置與測試
 
