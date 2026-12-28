@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "FolderHelm：Windows 檔案總管技術原型（唯讀）"
+license = "MIT"
 publish = false
 
 [dependencies]

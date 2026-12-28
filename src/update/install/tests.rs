@@ -34,6 +34,35 @@ const NEW: Version = Version::new(0, 1, 1);
 /// 與 packages.ps1 的內容相同。
 const NEW_PROGRAM: &str = "FolderHelm install test payload 0.1.1";
 
+/// 檔案正被使用（`ERROR_SHARING_VIOLATION`）、內容仍對應在記憶體中（`ERROR_USER_MAPPED_FILE`）。
+/// 程式剛結束或系統正在掃描時會短暫出現。
+const BUSY: [i32; 2] = [32, 1224];
+/// 最多約兩秒；一直被占住時照樣回報失敗。
+const BUSY_ATTEMPTS: u32 = 40;
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
+
+/// 只在檔案暫時被占住時重試，其他錯誤立即回報。
+fn retry_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..BUSY_ATTEMPTS {
+        match attempt() {
+            Err(error)
+                if error
+                    .raw_os_error()
+                    .is_some_and(|code| BUSY.contains(&code)) =>
+            {
+                thread::sleep(BUSY_PAUSE);
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
+/// 覆寫模擬安裝位置上已存在的主程式。
+fn replace_program(app: &Path, content: &str) -> io::Result<()> {
+    retry_busy(|| fs::write(app, content))
+}
+
 /// 只存在測試記憶體的金鑰。
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
@@ -146,7 +175,7 @@ impl System for FakeSystem {
         for word in script.split_whitespace() {
             match word {
                 "refuse" => return Err(io::Error::other("無法啟動")),
-                "update" => match fs::write(&app, NEW_PROGRAM) {
+                "update" => match replace_program(&app, NEW_PROGRAM) {
                     Ok(()) => Records::set(&self.0, "0.1.1", NEW_CODE),
                     // 最後檢查之後才開啟的程式會占住檔案，安裝程式無法取代。
                     Err(_) => {
@@ -156,8 +185,10 @@ impl System for FakeSystem {
                 },
                 "intrude" => drop(idle(&self.0)),
                 "register" => Records::set(&self.0, "0.1.1", NEW_CODE),
-                "wrong-file" => fs::write(&app, "FolderHelm install test payload 0.1.X").unwrap(),
-                "damage" => fs::write(&app, "damaged").unwrap(),
+                "wrong-file" => {
+                    replace_program(&app, "FolderHelm install test payload 0.1.X").unwrap()
+                }
+                "damage" => replace_program(&app, "damaged").unwrap(),
                 "lose-track" => failures = 3,
                 number => code = number.parse().unwrap(),
             }
@@ -314,6 +345,63 @@ fn begin_error(world: &World, content: &[u8], chosen: Version) -> InstallError {
     assert_eq!((world.count(".msi"), world.count(".exe")), (0, 0));
     assert!(world.log().is_empty(), "不該安裝或重開");
     refused.reason
+}
+
+#[test]
+fn only_busy_files_are_retried_and_only_a_few_times() {
+    // 前 `busy` 次失敗，之後成功；傳回結果與實際嘗試次數。
+    let run = |code: i32, busy: u32| {
+        let mut attempts = 0;
+        let result = retry_busy(|| {
+            attempts += 1;
+            match attempts <= busy {
+                true => Err(io::Error::from_raw_os_error(code)),
+                false => Ok(attempts),
+            }
+        });
+        (result.map_err(|error| error.raw_os_error()), attempts)
+    };
+    for code in [32, 1224] {
+        assert_eq!(run(code, 0), (Ok(1), 1));
+        assert_eq!(run(code, 2), (Ok(3), 3));
+        // 最後一次才成功，以及始終被占住
+        assert_eq!(run(code, 39), (Ok(40), 40));
+        assert_eq!(run(code, u32::MAX), (Err(Some(code)), 40));
+    }
+    // 找不到檔案、拒絕存取、區段鎖定、磁碟已滿
+    for code in [2, 5, 33, 112] {
+        assert_eq!(run(code, u32::MAX), (Err(Some(code)), 1));
+    }
+    // 沒有系統錯誤碼
+    let mut attempts = 0;
+    let result: io::Result<()> = retry_busy(|| {
+        attempts += 1;
+        Err(io::Error::other("其他錯誤"))
+    });
+    assert!(result.is_err());
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn program_released_shortly_after_is_still_replaced() {
+    let world = World::new(b"old program");
+    let holder = process::open_locked(&world.app()).unwrap();
+    let error = fs::write(world.app(), "x").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(200));
+            drop(holder);
+        });
+        replace_program(&world.app(), NEW_PROGRAM).unwrap();
+    });
+    assert_eq!(fs::read(world.app()).unwrap(), NEW_PROGRAM.as_bytes());
+
+    // 一直被占住時放棄，內容不變。
+    let _holder = process::open_locked(&world.app()).unwrap();
+    let error = replace_program(&world.app(), "x").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+    assert_eq!(fs::read(world.app()).unwrap(), NEW_PROGRAM.as_bytes());
 }
 
 #[test]
@@ -584,7 +672,7 @@ fn changes_before_installing_stop_the_update() {
         let takeover = world.takeover();
         let mut holder = None;
         match change {
-            "program" => fs::write(world.app(), "changed").unwrap(),
+            "program" => replace_program(&world.app(), "changed").unwrap(),
             "records" => Records::set(&world.root.0, "0.1.1", NEW_CODE),
             // 其他程式占用主程式，且沒有在期限內放開
             _ => holder = Some(process::open_locked(&world.app()).unwrap()),

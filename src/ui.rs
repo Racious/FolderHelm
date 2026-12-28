@@ -1,6 +1,7 @@
 //! GPUI 介面。
 
 pub mod browser;
+pub mod licenses;
 pub mod measure;
 pub mod probe;
 pub mod settings;

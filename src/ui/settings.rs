@@ -1,4 +1,4 @@
-//! 設定視窗。目前只有版本與更新。
+//! 設定視窗：版本、更新與授權資訊的入口。
 
 use gpui::{
     App, Context, Entity, FocusHandle, SharedString, Subscription, Window, div, prelude::*, px,
@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use super::{
-    open_window_with, theme,
+    licenses, open_window_with, theme,
     update::{
         Readiness, Updater, button, dialog, heading, message_area, plain_text, status_text,
         version_label,
@@ -148,8 +148,20 @@ impl Render for SettingsWindow {
                     ),
             )
             .child(
-                plain_text("privacy", "檢查時只向 GitHub 查詢公開的發行資料。")
-                    .text_color(theme::muted()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        plain_text("privacy", "檢查時只向 GitHub 查詢公開的發行資料。")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_color(theme::muted()),
+                    )
+                    .child(
+                        button("show-licenses", "授權資訊", false, true)
+                            .on_click(|_, _, cx| licenses::open(cx)),
+                    ),
             )
     }
 }

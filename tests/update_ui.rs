@@ -16,6 +16,7 @@ use folderhelm::{
     ui::{
         self,
         browser::Browser,
+        licenses::{Document, LicensesWindow},
         settings::{self, SettingsWindow},
         update::{self, Choice, Notice, Readiness, Stage, UpdateServices, UpdateWindow, Updater},
     },
@@ -622,6 +623,140 @@ fn failed_choices_stay_visible(cx: &mut TestAppContext) {
     click(prompt, "remind", cx);
     assert!(app.prompt(cx).is_none());
     assert_eq!(memory.skipped().unwrap(), None);
+}
+
+fn licenses(cx: &mut TestAppContext) -> Vec<WindowHandle<LicensesWindow>> {
+    let windows = cx.windows().into_iter();
+    windows.filter_map(|window| window.downcast()).collect()
+}
+
+/// 指定的一行是否完整出現在全文範圍內。
+fn reads(window: WindowHandle<LicensesWindow>, line: usize, cx: &mut TestAppContext) -> bool {
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let area = cx.debug_bounds("license-text").unwrap();
+    let line = cx.debug_bounds(format!("license-line-{line}").leak());
+    line.is_some_and(|line| line.top() >= area.top() && line.bottom() <= area.bottom())
+}
+
+#[gpui::test]
+fn licenses_are_readable_from_settings(cx: &mut TestAppContext) {
+    // 沒有預備任何回覆：若有連線查詢即失敗。
+    let app = App::start([], Arc::new(Memory::default()), None, cx);
+    let settings = app.settings(cx);
+    assert!(licenses(cx).is_empty(), "開啟前不應建立視窗");
+    click(settings, "show-licenses", cx);
+    click(settings, "show-licenses", cx);
+    let [window] = licenses(cx)[..] else {
+        panic!("應只有一個授權視窗");
+    };
+    let document = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |licenses, _, _| licenses.document())
+            .unwrap()
+    };
+    assert_eq!(document(cx), Document::Project);
+    let last = Document::Project.text().lines().count() - 1;
+    assert!(reads(window, 0, cx));
+    press(window, "end", cx);
+    assert!(reads(window, last, cx));
+
+    click(window, "show-third-party", cx);
+    assert_eq!(document(cx), Document::ThirdParty);
+    let last = Document::ThirdParty.text().lines().count() - 1;
+    assert!(last > 5000);
+    assert!(reads(window, 0, cx) && !reads(window, last, cx));
+    // 切換後不必移動焦點就能捲動。
+    press(window, "end", cx);
+    assert!(reads(window, last, cx));
+    // 由結尾往回翻頁不會跳回開頭。
+    press(window, "pageup", cx);
+    assert!(!reads(window, last, cx) && !reads(window, 0, cx));
+    press(window, "pagedown", cx);
+    assert!(reads(window, last, cx));
+    press(window, "home", cx);
+    assert!(reads(window, 0, cx));
+
+    // 只排版附近的內容，不處理整份全文。
+    assert!(!shows(window, "license-line-5000", cx));
+
+    // 關閉後可以重新開啟，不影響設定與重新檢查更新。
+    VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("escape");
+    assert!(licenses(cx).is_empty());
+    assert_eq!(app.settings(cx), settings);
+    click(settings, "show-licenses", cx);
+    assert_eq!(licenses(cx).len(), 1);
+    click(licenses(cx)[0], "close-licenses", cx);
+    assert!(licenses(cx).is_empty());
+}
+
+#[gpui::test]
+fn every_license_line_can_be_reached_by_paging(cx: &mut TestAppContext) {
+    let app = App::start([], Arc::new(Memory::default()), None, cx);
+    click(app.settings(cx), "show-licenses", cx);
+    let window = licenses(cx)[0];
+    click(window, "show-third-party", cx);
+    let mut seen = 0;
+    let last = Document::ThirdParty.text().lines().count();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    // 每一頁都接續上一頁，中間沒有遺漏。
+    while seen < last {
+        let area = cx.debug_bounds("license-text").unwrap();
+        let before = seen;
+        while seen < last
+            && cx
+                .debug_bounds(format!("license-line-{seen}").leak())
+                .is_some_and(|line| line.top() < area.bottom() && line.bottom() > area.top())
+        {
+            seen += 1;
+        }
+        assert!(seen > before, "第 {before} 行之後中斷");
+        cx.simulate_keystrokes("pagedown");
+    }
+}
+
+#[gpui::test]
+fn licenses_fit_the_smallest_window_and_close_with_the_main_window(cx: &mut TestAppContext) {
+    let app = App::start([json(AVAILABLE)], Arc::new(Memory::default()), None, cx);
+    let settings = app.settings(cx);
+    click(settings, "show-licenses", cx);
+    let window = licenses(cx)[0];
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(size(px(400.), px(320.)));
+    visual.run_until_parked();
+    for target in [
+        "license-text",
+        "show-project-license",
+        "show-third-party",
+        "close-licenses",
+    ] {
+        let bounds = visual.debug_bounds(target).unwrap();
+        let inside = bounds.left() >= px(0.)
+            && bounds.right() <= px(400.)
+            && bounds.top() >= px(0.)
+            && bounds.bottom() <= px(320.);
+        assert!(inside, "{target}：{bounds:?}");
+    }
+    let area = visual.debug_bounds("license-text").unwrap();
+    assert!(area.size.height >= px(60.));
+    visual.simulate_keystrokes("end");
+    let last = Document::Project.text().lines().count() - 1;
+    assert!(reads(window, last, cx));
+
+    // 開著授權資訊時仍可檢查更新；設定關閉後可以繼續閱讀。
+    click(settings, "check-update", cx);
+    assert!(app.status(cx).contains("有新版本 v0.1.1"));
+    settings
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(licenses(cx).len(), 1);
+
+    app.main
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 0);
 }
 
 #[gpui::test]
@@ -1322,7 +1457,12 @@ fn long_failure_keeps_every_control_visible(cx: &mut TestAppContext) {
     check(prompt.into(), 440., 400., &prompt_targets, cx);
 
     let settings = app.settings(cx);
-    let targets = ["install-status", "show-update", "check-update"];
+    let targets = [
+        "install-status",
+        "show-update",
+        "check-update",
+        "show-licenses",
+    ];
     check(settings.into(), 400., 320., &targets, cx);
     // 無法確認狀態時，按鈕最多。
     let memory = Arc::new(Memory::default());
@@ -1335,6 +1475,7 @@ fn long_failure_keeps_every_control_visible(cx: &mut TestAppContext) {
         "show-update",
         "confirm-status",
         "check-update",
+        "show-licenses",
     ];
     check(settings.into(), 400., 320., &targets, cx);
     let notice = app

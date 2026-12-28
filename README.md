@@ -13,7 +13,31 @@ Windows 檔案總管技術原型，v0.1.0。以 Rust 與上游 GPUI 製作，**�
 
 GPUI 固定在上述官方 commit，未使用第三方 fork。這是上游把 `zlog`、`ztracing`、`ztracing_macro` 由 GPL-3.0-or-later 改為 Apache-2.0 的合併（[zed#63573](https://github.com/zed-industries/zed/pull/63573)）；較早的版本會帶入 GPL 相依，**不要往回移**。上游在這個 commit 標示的工具鏈是 1.97.1，本專案實測可用 1.95.0 編譯，但上游不保證；crates.io 的 `gpui 0.3.0` 用到 1.95.0 尚未穩定的功能，須先升級工具鏈。
 
-依目前鎖定的版本盤點，相依中沒有 GPL 套件。**對外散布執行檔前仍須處理其餘授權事項**，包括 FolderHelm 本身的授權與第三方聲明的提供方式，見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+依目前鎖定的版本盤點，相依中沒有 GPL 套件。授權與散布前的待辦見「授權」。
+
+## 授權
+
+| 範圍 | 授權 |
+|---|---|
+| FolderHelm 自己的原始碼 | [MIT](LICENSE)，Copyright (c) 2026 Racious |
+| `src/ui/text_input.rs` | 改寫自 GPUI 官方範例 `crates/gpui/examples/input.rs`，該檔沿用 **Apache-2.0**，檔首註明來源與改動 |
+| GPUI、其他相依套件、Rust 標準程式庫與 Microsoft C 執行階段 | 各自的授權，**不因本專案採用 MIT 而改變**，見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) |
+
+兩份文件的全文都編譯進執行檔，在「設定」按「授權資訊」即可離線閱讀，因此單獨散布執行檔或安裝套件時也會一併附上。
+
+**對外散布執行檔前仍有待裁決事項**，列在第三方聲明的「發行前仍待裁決」。整理聲明不代表已完成法律審核，發行流程的「授權與第三方聲明」也尚未核准。
+
+更新相依或工具鏈後，重新產生並核對第三方聲明：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\collect-notices.ps1
+```
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\collect-notices.ps1 -Check
+```
+
+第一個指令只在缺少已釘選的上游授權檔時連線；第二個完全離線，只比對而不寫檔。內容須由人審閱後才能提交。
 
 ## 建置與測試
 
@@ -59,7 +83,7 @@ target\release\folderhelm.exe --demo-100k --measure 2>&1 | Out-Host
 
 ## 檢查更新
 
-一般瀏覽時，視窗出現後會在背景檢查一次有沒有新的正式版；沒有新版或連不上時不會打擾。也可以從工具列右端的「設定」手動檢查，並看到檢查結果。`--demo-100k`、`--measure`、`--probe` 不檢查更新。
+一般瀏覽時，視窗出現後會在背景檢查一次有沒有新的正式版；沒有新版或連不上時不會打擾。也可以從工具列右端的「設定」手動檢查，並看到檢查結果；同一個視窗也能離線閱讀授權全文。`--demo-100k`、`--measure`、`--probe` 不檢查更新。
 
 有新版時會出現更新視窗，列出目前版本、最新版本與更新內容：
 
@@ -297,7 +321,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build.ps1
 
 只使用 Windows 內建的 Windows Installer 資料庫 API 與 `makecab`，不需另裝工具，也不會安裝套件。版本取自 `Cargo.toml`；執行檔重新建置並靜態連結 C 執行階段，不需另裝 Visual C++ 可轉散發套件。打包一開始就移除同版舊成品，失敗時不會留下可用的檔案。
 
-**這個套件尚未實際安裝過，也未簽署，請勿發布或在日常電腦安裝**；須先完成下方的隔離驗收，並處理「環境」一節的授權問題。
+**這個套件尚未實際安裝過，也未簽署，請勿發布或在日常電腦安裝**；須先完成下方的隔離驗收，並處理「授權」一節的待裁決事項。
 
 | 項目 | 內容 |
 |---|---|
