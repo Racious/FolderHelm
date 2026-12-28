@@ -67,7 +67,83 @@ pub fn parse_input(input: &OsStr) -> io::Result<PathBuf> {
     std::path::absolute(PathBuf::from(text))
 }
 
-/// 確認整條路徑都留在本機，必須在開啟路徑之前呼叫。
+/// 把相對於 `base` 的輸入轉成絕對路徑，整理方式與 [`parse_input`] 相同。
+///
+/// `base` 原樣保留。整條一起整理會去掉其中資料夾名稱結尾的句點，換成另一個資料夾。
+pub fn parse_relative(base: &Path, input: &OsStr) -> io::Result<PathBuf> {
+    let mut base = base.to_path_buf();
+    let mut typed = PathBuf::new();
+    for component in Path::new(input).components() {
+        match component {
+            Component::ParentDir => {
+                if !typed.pop() {
+                    base.pop();
+                }
+            }
+            // 追加像 `C:` 的名稱會取代整條路徑。
+            Component::Normal(name) if name.as_encoded_bytes().contains(&b':') => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "名稱不能包含冒號",
+                ));
+            }
+            Component::Normal(name) => typed.push(name),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    // 只借用磁碟根目錄來整理輸入的部分，不讀取磁碟。
+    let root = Path::new("C:\\");
+    let parsed = parse_input(root.join(typed).as_os_str())?;
+    match parsed.strip_prefix(root) {
+        Ok(typed) => {
+            base.extend(typed.components());
+            Ok(base)
+        }
+        // 裝置名稱會被轉成其他位置，由開啟前的檢查拒絕。
+        Err(_) => Ok(parsed),
+    }
+}
+
+/// 轉成 `\\?\` 完整格式，讓系統照原樣使用每個名稱。只看文字，不讀取磁碟。
+///
+/// 一般格式會去掉名稱結尾的句點與空白，因而開啟相鄰的另一個資料夾。
+/// 不是由磁碟根目錄開始，或含有上層符號、不能用於名稱的字元時一律拒絕，不猜測它的意思。
+pub fn exact(path: &Path) -> Result<PathBuf, ListError> {
+    let mut components = path.components();
+    let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) =
+        (components.next(), components.next())
+    else {
+        return Err(ListError::NotLocal);
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return Err(ListError::NotLocal);
+    };
+    let mut result = OsString::from(format!("\\\\?\\{}:", letter as char));
+    let mut is_root = true;
+    for component in components {
+        // 完整格式不把「/」當成分隔符號，但之後組路徑時會，因此同樣拒絕。
+        let name = match component {
+            Component::Normal(name)
+                if !name
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|byte| b":/".contains(byte)) =>
+            {
+                name
+            }
+            _ => return Err(ListError::NotFound),
+        };
+        result.push("\\");
+        result.push(name);
+        is_root = false;
+    }
+    if is_root {
+        result.push("\\");
+    }
+    Ok(result.into())
+}
+
+/// 確認整條路徑都留在本機，必須在開啟路徑之前呼叫。檢查與開啟須使用同一個路徑值。
 ///
 /// 由磁碟根目錄往下逐層檢查，每層只看該項目本身、不跟隨。遇到連結或掛接點
 /// 一律拒絕，因為不連線就無法確認它的去向。會讀取磁碟，不可在 UI 執行緒呼叫。

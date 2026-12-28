@@ -6,6 +6,8 @@ pub const FONT: &str = "Microsoft JhengHei UI";
 pub const ICON_FONT: &str = "Segoe MDL2 Assets";
 
 pub const ROW_HEIGHT: Pixels = px(32.);
+/// 搜尋結果的列高，容納名稱與所在位置兩行。
+pub const RESULT_HEIGHT: Pixels = px(46.);
 pub const DATE_WIDTH: Pixels = px(150.);
 pub const TYPE_WIDTH: Pixels = px(130.);
 pub const SIZE_WIDTH: Pixels = px(96.);
@@ -17,6 +19,11 @@ pub mod icon {
     pub const REFRESH: &str = "\u{E72C}";
     pub const SEARCH: &str = "\u{E721}";
     pub const SETTINGS: &str = "\u{E713}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const ADD: &str = "\u{E710}";
+    pub const CLOSE: &str = "\u{E711}";
+    pub const UNCHECKED: &str = "\u{E739}";
+    pub const CHECKED: &str = "\u{E73A}";
     pub const FILE: &str = "\u{E7C3}";
     pub const DRIVE: &str = "\u{EDA2}";
 }

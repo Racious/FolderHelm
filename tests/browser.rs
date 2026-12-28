@@ -4,15 +4,16 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use folderhelm::{
     cli::{self, Launch, Location},
     entry::{Entry, EntryKind},
-    listing::Update,
+    listing::{SortColumn, Update},
     ui::{
         self,
-        browser::{Browser, SelectNext},
+        browser::{Browser, Pane, SelectNext},
         probe::{MARKER, Probe, SAMPLE},
         text_input::{TextInput, TextInputEvent},
     },
@@ -21,6 +22,10 @@ use gpui::{
     AppContext, Entity, EntityInputHandler, ExternalPaths, FileDropEvent, Focusable, Modifiers,
     TestAppContext, VisualTestContext, point, px, size,
 };
+
+#[path = "support/open.rs"]
+mod support;
+use support::FakeOpener;
 
 fn sample(name: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("browser {name}"));
@@ -68,7 +73,7 @@ fn open_probe(folder: PathBuf, cx: &mut TestAppContext) -> (Entity<Probe>, &mut 
 }
 
 /// 改寫篩選文字但不等待背景排序，讓畫面停在舊結果。
-fn type_filter(browser: &Entity<Browser>, text: &str, cx: &mut VisualTestContext) {
+fn type_filter(browser: &Entity<Pane>, text: &str, cx: &mut VisualTestContext) {
     let input = browser.read_with(cx, |browser, _| browser.filter_input().clone());
     cx.update(|window, cx| {
         input.update(cx, |input, cx| {
@@ -78,43 +83,60 @@ fn type_filter(browser: &Entity<Browser>, text: &str, cx: &mut VisualTestContext
     });
 }
 
-fn open(location: Location, cx: &mut TestAppContext) -> (Entity<Browser>, &mut VisualTestContext) {
+/// 開啟主視窗，回傳其中唯一的分頁。
+fn open(location: Location, cx: &mut TestAppContext) -> (Entity<Pane>, &mut VisualTestContext) {
+    open_with(FakeOpener::new(), location, cx)
+}
+
+fn open_with(
+    opener: Arc<FakeOpener>,
+    location: Location,
+    cx: &mut TestAppContext,
+) -> (Entity<Pane>, &mut VisualTestContext) {
     cx.executor().allow_parking();
     cx.update(ui::init);
     let (browser, cx) = cx.add_window_view(|window, cx| Browser::new(location, window, cx));
     cx.simulate_resize(size(px(1180.), px(760.)));
     cx.run_until_parked();
-    (browser, cx)
+    let pane = browser.read_with(cx, |browser, _| browser.pane().clone());
+    browser.update(cx, |browser, cx| browser.set_opener(opener, cx));
+    (pane, cx)
 }
 
-fn names(browser: &Entity<Browser>, cx: &mut VisualTestContext) -> Vec<String> {
+fn names(browser: &Entity<Pane>, cx: &mut VisualTestContext) -> Vec<String> {
     browser.read_with(cx, |browser, _| {
         let names = browser.listing().names();
         names.into_iter().map(String::from).collect()
     })
 }
 
-fn selected(browser: &Entity<Browser>, cx: &mut VisualTestContext) -> Option<String> {
+fn selected(browser: &Entity<Pane>, cx: &mut VisualTestContext) -> Option<String> {
     browser.read_with(cx, |browser, _| {
         browser.selected_entry().map(|entry| entry.name.clone())
     })
 }
 
-fn count(browser: &Entity<Browser>, cx: &mut VisualTestContext) -> String {
+fn count(browser: &Entity<Pane>, cx: &mut VisualTestContext) -> String {
     browser.read_with(cx, |browser, _| browser.count_label())
 }
 
 #[gpui::test]
 fn keyboard_navigation_filter_and_history(cx: &mut TestAppContext) {
     let root = sample("鍵盤");
-    let (browser, cx) = open(Location::Folder(root.clone()), cx);
+    let opener = FakeOpener::new();
+    let (browser, cx) = open_with(opener.clone(), Location::Folder(root.clone()), cx);
     assert_eq!(names(&browser, cx), ["相片 旅", "a.txt", "日本語.md"]);
     assert_eq!(count(&browser, cx), "3 個項目");
 
     cx.simulate_keystrokes("down down");
     assert_eq!(selected(&browser, cx).as_deref(), Some("a.txt"));
-    // 檔案按 Enter 不會離開，也不會開啟。
+    // 檔案按 Enter 交給預設程式一次，畫面不離開。
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        opener.take(),
+        [root.join("a.txt").components().collect::<PathBuf>()]
+    );
     assert_eq!(count(&browser, cx), "3 個項目");
 
     cx.simulate_keystrokes("up enter");
@@ -144,8 +166,9 @@ fn keyboard_navigation_filter_and_history(cx: &mut TestAppContext) {
 #[gpui::test]
 fn filtered_out_selection_cannot_be_opened(cx: &mut TestAppContext) {
     let root = sample("篩選");
-    let (browser, cx) = open(Location::Folder(root.clone()), cx);
-    let at_root = |browser: &Entity<Browser>, cx: &mut VisualTestContext| {
+    let opener = FakeOpener::new();
+    let (browser, cx) = open_with(opener.clone(), Location::Folder(root.clone()), cx);
+    let at_root = |browser: &Entity<Pane>, cx: &mut VisualTestContext| {
         browser.read_with(cx, |browser, _| {
             assert_eq!(browser.location(), &Location::Folder(root.clone()));
         });
@@ -166,6 +189,7 @@ fn filtered_out_selection_cannot_be_opened(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("enter enter");
         cx.run_until_parked();
         at_root(&browser, cx);
+        assert!(opener.take().is_empty());
 
         cx.simulate_keystrokes("ctrl-f escape");
         cx.run_until_parked();
@@ -208,7 +232,7 @@ fn matching_selection_survives_filter_sort_and_reload(cx: &mut TestAppContext) {
         assert_eq!(selected(&browser, cx).as_deref(), Some("日本語.md"));
     };
     expect(cx);
-    browser.update(cx, |browser, cx| browser.toggle_sort(cx));
+    browser.update(cx, |browser, cx| browser.sort_by(SortColumn::Name, cx));
     cx.run_until_parked();
     expect(cx);
     cx.simulate_keystrokes("f5");
@@ -309,7 +333,7 @@ fn sort_toggle_keeps_selection(cx: &mut TestAppContext) {
     let (browser, cx) = open(Location::Folder(root), cx);
     cx.simulate_keystrokes("end");
     assert_eq!(selected(&browser, cx).as_deref(), Some("日本語.md"));
-    browser.update(cx, |browser, cx| browser.toggle_sort(cx));
+    browser.update(cx, |browser, cx| browser.sort_by(SortColumn::Name, cx));
     cx.run_until_parked();
     assert_eq!(names(&browser, cx), ["日本語.md", "a.txt", "相片 旅"]);
     assert_eq!(selected(&browser, cx).as_deref(), Some("日本語.md"));

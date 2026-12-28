@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use futures::channel::oneshot;
 use gpui::{App, AsyncApp, Entity, Pixels, Window, WindowHandle, point, profiler, px};
 
-use super::browser::{Browser, LoadTimings};
+use super::browser::{Browser, LoadTimings, Pane};
 use crate::listing::Status;
 
 const LOAD_SAMPLES: usize = 20;
@@ -36,14 +36,15 @@ async fn run(window: WindowHandle<Browser>, cx: &mut AsyncApp) -> anyhow::Result
         "release"
     };
     println!("編譯模式 {mode}");
-    wait_until_sorted(window, cx).await?;
+    let pane = window.update(cx, |browser, _, _| browser.pane().clone())?;
+    wait_until_sorted(&pane, cx).await?;
 
     let (mut first_batch, mut first_frame) = (Vec::new(), Vec::new());
     let (mut loaded, mut sorted, mut total) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..LOAD_SAMPLES {
         let mut frames = profiler::FrameTimingCollector::new();
-        window.update(cx, |browser, _, cx| browser.reload(cx))?;
-        let timings = wait_until_sorted(window, cx).await?;
+        pane.update(cx, Pane::reload);
+        let timings = wait_until_sorted(&pane, cx).await?;
         // 等最後一次更新畫出來，再收集這一輪的幀。
         cx.background_executor()
             .timer(Duration::from_millis(60))
@@ -64,10 +65,10 @@ async fn run(window: WindowHandle<Browser>, cx: &mut AsyncApp) -> anyhow::Result
             total.push(done - timings.started);
         }
     }
-    let (count, scrollable) = window.update(cx, |browser, _, _| {
-        let max = browser.scroll_handle().0.borrow().base_handle.max_offset();
-        (browser.listing().row_count(), max.y > px(0.))
-    })?;
+    let (count, scrollable) = pane.read_with(cx, |pane, _| {
+        let max = pane.scroll_handle().0.borrow().base_handle.max_offset();
+        (pane.listing().row_count(), max.y > px(0.))
+    });
     println!("項目數 {count}，重新載入 {LOAD_SAMPLES} 次，起點皆為呼叫 reload");
     report("首批套用至清單", first_batch);
     report("首批後第一幀繪製完成", first_frame);
@@ -81,7 +82,7 @@ async fn run(window: WindowHandle<Browser>, cx: &mut AsyncApp) -> anyhow::Result
     }
     measure_scroll(window, Pattern::Sweep, cx).await?;
     measure_scroll(window, Pattern::Wheel, cx).await?;
-    let built = window.update(cx, |browser, _, _| browser.max_rows_built())?;
+    let built = pane.read_with(cx, |pane, _| pane.max_rows_built());
     println!("單次繪製最多建立 {built} 列");
     Ok(())
 }
@@ -112,9 +113,9 @@ async fn measure_scroll(
 ) -> anyhow::Result<()> {
     let mut frames = profiler::FrameTimingCollector::new();
     let (done, finished) = oneshot::channel();
-    let active_before = window.update(cx, |_, window, cx| {
-        let browser = cx.entity();
-        window.on_next_frame(move |window, cx| scroll_step(browser, pattern, 0, done, window, cx));
+    let active_before = window.update(cx, |browser, window, _| {
+        let pane = browser.pane().clone();
+        window.on_next_frame(move |window, cx| scroll_step(pane, pattern, 0, done, window, cx));
         window.is_window_active()
     })?;
     finished.await?;
@@ -139,15 +140,12 @@ async fn measure_scroll(
     Ok(())
 }
 
-async fn wait_until_sorted(
-    window: WindowHandle<Browser>,
-    cx: &mut AsyncApp,
-) -> anyhow::Result<LoadTimings> {
+async fn wait_until_sorted(pane: &Entity<Pane>, cx: &mut AsyncApp) -> anyhow::Result<LoadTimings> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let (timings, status) = window.update(cx, |browser, _, _| {
-            (browser.timings(), browser.listing().status().clone())
-        })?;
+        let (timings, status) = pane.read_with(cx, |pane, _| {
+            (pane.timings(), pane.listing().status().clone())
+        });
         if let Status::Failed(error) = status {
             anyhow::bail!("{error}");
         }
@@ -162,7 +160,7 @@ async fn wait_until_sorted(
 }
 
 fn scroll_step(
-    browser: Entity<Browser>,
+    pane: Entity<Pane>,
     pattern: Pattern,
     step: usize,
     done: oneshot::Sender<()>,
@@ -174,8 +172,8 @@ fn scroll_step(
         let _ = done.send(());
         return;
     }
-    browser.update(cx, |browser, cx| {
-        let handle = browser.scroll_handle().0.borrow().base_handle.clone();
+    pane.update(cx, |pane, cx| {
+        let handle = pane.scroll_handle().0.borrow().base_handle.clone();
         let max = handle.max_offset().y;
         let distance = match pattern {
             Pattern::Sweep => max * (step as f32 / SCROLL_FRAMES as f32),
@@ -184,8 +182,7 @@ fn scroll_step(
         handle.set_offset(point(px(0.), -distance));
         cx.notify();
     });
-    window
-        .on_next_frame(move |window, cx| scroll_step(browser, pattern, step + 1, done, window, cx));
+    window.on_next_frame(move |window, cx| scroll_step(pane, pattern, step + 1, done, window, cx));
 }
 
 fn report(label: &str, mut samples: Vec<Duration>) {

@@ -6,6 +6,8 @@ use std::{
     fs::DirEntry,
     io,
     os::windows::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -28,6 +30,8 @@ pub enum EntryKind {
 pub struct Entry {
     /// 原始檔名。含無法轉成 UTF-8 的字元時，仍以此值組出正確路徑。
     pub file_name: OsString,
+    /// 只有跨資料夾搜尋才需要，兄弟項目共用這段路徑。
+    pub relative_parent: Option<Arc<Path>>,
     pub name: String,
     /// 小寫名稱，供篩選與排序使用。
     pub key: String,
@@ -49,6 +53,7 @@ impl Entry {
             key: name.to_lowercase(),
             name,
             file_name,
+            relative_parent: None,
             kind,
             size,
             modified,
@@ -73,6 +78,29 @@ impl Entry {
         let mut result = Self::new(entry.file_name(), kind, size, metadata.modified().ok());
         result.hidden = metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
         Ok(result)
+    }
+
+    pub fn relative_path(&self) -> PathBuf {
+        self.relative_parent
+            .as_deref()
+            .unwrap_or(Path::new(""))
+            .join(&self.file_name)
+    }
+
+    /// 用已有的小寫字串比較副檔名，排序時不用反覆配置顯示用文字。
+    pub(crate) fn type_key(&self) -> (u8, &str) {
+        match self.kind {
+            EntryKind::Folder => (0, ""),
+            EntryKind::FolderLink => (1, ""),
+            EntryKind::FileLink => (2, ""),
+            EntryKind::File => (
+                3,
+                self.key
+                    .rsplit_once('.')
+                    .filter(|(stem, _)| !stem.is_empty())
+                    .map_or("", |(_, ext)| ext),
+            ),
+        }
     }
 
     pub fn is_folder(&self) -> bool {
@@ -110,6 +138,7 @@ pub fn compare_entries(a: &Entry, b: &Entry) -> Ordering {
         .cmp(&a.is_folder())
         .then_with(|| natural_cmp(&a.key, &b.key))
         .then_with(|| a.file_name.cmp(&b.file_name))
+        .then_with(|| a.relative_parent.cmp(&b.relative_parent))
 }
 
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {

@@ -14,10 +14,10 @@ use crate::{entry::Entry, paths};
 
 /// 首批從小量開始，讓畫面盡快有內容；之後加大以減少更新次數。
 const FIRST_BATCH: usize = 256;
-const NEXT_BATCH: usize = 4096;
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const NEXT_BATCH: usize = 4096;
+pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// 系統持續回報錯誤而不前進時，避免無限迴圈。
-const MAX_CONSECUTIVE_ERRORS: usize = 64;
+pub(crate) const MAX_CONSECUTIVE_ERRORS: usize = 64;
 
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
@@ -83,12 +83,20 @@ pub fn enumerate_folder(
     cancel: &CancelToken,
     sink: impl FnMut(Vec<Entry>) -> bool,
 ) -> Result<Option<Summary>, ListError> {
-    paths::check_local(path)?;
-    if !fs::symlink_metadata(path)?.is_dir() {
+    Ok(send_batches(open_folder(path)?, cancel, sink))
+}
+
+/// 確認位於本機且沒有經過連結後，開啟資料夾。單層列舉與搜尋都由此讀取，名稱的解讀才會一致。
+pub(crate) fn open_folder(
+    path: &Path,
+) -> Result<impl Iterator<Item = io::Result<Entry>> + use<>, ListError> {
+    let path = paths::exact(path)?;
+    paths::check_local(&path)?;
+    if !fs::symlink_metadata(&path)?.is_dir() {
         return Err(ListError::NotAFolder);
     }
-    let items = fs::read_dir(path)?.map(|item| item.and_then(|item| Entry::from_dir_entry(&item)));
-    Ok(send_batches(items, cancel, sink))
+    let items = fs::read_dir(&path)?;
+    Ok(items.map(|item| item.and_then(|item| Entry::from_dir_entry(&item))))
 }
 
 /// 把任何項目來源切成批次送出。單筆失敗只計數，不中斷。

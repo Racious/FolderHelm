@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::{
     cli::{Launch, Location},
+    open,
     update::cleanup,
 };
 
@@ -95,6 +96,8 @@ pub fn launch(launch: Launch, cx: &mut App) -> anyhow::Result<()> {
                 update::UpdateServices::production(),
                 |cx| {
                     let window = open_browser(location, cx)?;
+                    // 唯一接上系統的位置；示範、量測、探測模式與測試都不會開啟檔案。
+                    window.update(cx, |browser, _, cx| browser.set_opener(open::system(), cx))?;
                     // 已領取上一次的結果，也確認沒有更新正在進行。在背景執行，不等待。
                     cleanup::start();
                     Ok(window)
