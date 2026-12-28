@@ -3,8 +3,11 @@
 # 分成四個工作，各用一部新的執行機，權限互不相同：
 #   check  唯讀。核對 tag、版本、開關、更新說明、核准與自動驗證，任何一項不符就到此為止
 #   build  唯讀。只有這裡執行相依套件的程式碼，因此拿不到任何密鑰或寫入權限
-#   sign   唯讀，使用 folderhelm-release 環境。私鑰只交給簽署的那一個步驟
-#   draft  可以寫入發行，但拿不到私鑰。建立草稿後全部下載回來核對
+#   sign   唯讀，使用 folderhelm-release 環境。簽署私鑰只交給簽署的那一個步驟
+#   draft  可以寫入發行，使用 folderhelm-draft 環境，拿不到簽署私鑰。建立草稿後全部下載回來核對
+#
+# 工作之間只傳遞加密後的套件，因為公開儲存庫的 artifact 任何登入的人都可能下載。build 只有公鑰；傳輸私鑰與
+# 簽署私鑰是不同的金鑰，只交給 sign 與 draft 的解密步驟。
 #
 # 簽署的是更新清單，不是 Windows 的程式碼簽章。
 name: release
@@ -92,14 +95,23 @@ jobs:
         id: package
         run: .\packaging\windows\release.ps1 -Tag $env:GITHUB_REF_NAME -BuildTo "$env:RUNNER_TEMP\package"
         timeout-minutes: 75
-      # 只供這次執行的後續工作與發布後的指紋核對，不是發行檔。名稱含執行次數，重跑時不會取到前一次的內容。
+      - name: 加密套件
+        run: node packaging/windows/release.mjs encrypt --package "$env:RUNNER_TEMP\package\$env:FH_ASSET" --payload "$env:RUNNER_TEMP\package\folderhelm.exe" --size $env:FH_SIZE --sha256 $env:FH_SHA256 --payload-size $env:FH_PAYLOAD_SIZE --payload-sha256 $env:FH_PAYLOAD_SHA256 --out "$env:RUNNER_TEMP\transport"
+        env:
+          FH_ASSET: ${{ steps.package.outputs.asset }}
+          FH_SIZE: ${{ steps.package.outputs.size }}
+          FH_SHA256: ${{ steps.package.outputs.sha256 }}
+          FH_PAYLOAD_SIZE: ${{ steps.package.outputs.payload_size }}
+          FH_PAYLOAD_SHA256: ${{ steps.package.outputs.payload_sha256 }}
+      # 只上傳密文這一個檔案，供這次執行的後續工作使用。名稱含執行次數，重跑時不會取到前一次的內容。
       # https://github.com/actions/upload-artifact/releases/tag/v7.0.2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: internal-package-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/package
+          path: ${{ runner.temp }}/transport/package.enc
           if-no-files-found: error
-          retention-days: 30
+          # 只需要涵蓋等待核准的時間。
+          retention-days: 7
 
   sign:
     needs: build
@@ -131,9 +143,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: internal-package-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/package
+          path: ${{ runner.temp }}/transport
       - name: 核對來源與內容
         run: node packaging/windows/release.mjs check
+      - name: 解密套件
+        run: node packaging/windows/release.mjs decrypt --folder "$env:RUNNER_TEMP\transport" --size $env:FH_SIZE --sha256 $env:FH_SHA256 --payload-size $env:FH_PAYLOAD_SIZE --payload-sha256 $env:FH_PAYLOAD_SHA256 --out "$env:RUNNER_TEMP\package"
+        env:
+          FOLDERHELM_TRANSPORT_RSA_PKCS8_B64: ${{ secrets.FOLDERHELM_TRANSPORT_RSA_PKCS8_B64 }}
       - name: 核對套件與候選指紋
         run: .\packaging\windows\release.ps1 -Tag $env:GITHUB_REF_NAME -Package "$env:RUNNER_TEMP\package\$env:FH_ASSET" -Payload "$env:RUNNER_TEMP\package\folderhelm.exe" -Size $env:FH_SIZE -SHA256 $env:FH_SHA256 -PayloadSize $env:FH_PAYLOAD_SIZE -PayloadSHA256 $env:FH_PAYLOAD_SHA256
       - name: 簽署更新清單
@@ -150,6 +166,7 @@ jobs:
     needs: [build, sign]
     runs-on: windows-2022
     timeout-minutes: 45
+    environment: folderhelm-draft
     permissions:
       contents: write
     env:
@@ -174,7 +191,12 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: internal-package-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/package
+          path: ${{ runner.temp }}/transport
+      # 會先重新核對來源與內容。
+      - name: 解密套件
+        run: node packaging/windows/release.mjs decrypt --folder "$env:RUNNER_TEMP\transport" --size $env:FH_SIZE --sha256 $env:FH_SHA256 --payload-size $env:FH_PAYLOAD_SIZE --payload-sha256 $env:FH_PAYLOAD_SHA256 --out "$env:RUNNER_TEMP\package"
+        env:
+          FOLDERHELM_TRANSPORT_RSA_PKCS8_B64: ${{ secrets.FOLDERHELM_TRANSPORT_RSA_PKCS8_B64 }}
       - name: 建立草稿並下載核對
         run: node packaging/windows/release.mjs draft --package "$env:RUNNER_TEMP\package\$env:FH_ASSET" --signature $env:FH_SIGNATURE --size $env:FH_SIZE --sha256 $env:FH_SHA256 --out "$env:RUNNER_TEMP\release"
         timeout-minutes: 35

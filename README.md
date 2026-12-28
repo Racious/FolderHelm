@@ -471,14 +471,50 @@ node packaging\windows\release.mjs precheck --tag v0.1.1
 | 工作 | 內容 | 權限 |
 |---|---|---|
 | `check` | 核對 tag、main、版本、開關、更新說明、人工核准與 `verify` 的結果 | 唯讀 |
-| `build` | 以 `build.ps1` 建置、打包並檢查 | 唯讀，沒有密鑰 |
-| `sign` | 核對套件與候選指紋後，簽署更新清單 | 唯讀，`folderhelm-release` 環境；私鑰只交給簽署的步驟 |
-| `draft` | 建立草稿、上傳三個檔案、全部下載回來驗簽並比對 | 可寫入發行，沒有私鑰 |
+| `build` | 以 `build.ps1` 建置、打包並檢查，再以公鑰加密 | 唯讀，沒有密鑰 |
+| `sign` | 解密、核對套件與候選指紋後，簽署更新清單 | 唯讀，`folderhelm-release` 環境；傳輸私鑰只交給解密的步驟，簽署私鑰只交給簽署的步驟 |
+| `draft` | 解密後建立草稿、上傳三個檔案、全部下載回來驗簽並比對 | 可寫入發行，`folderhelm-draft` 環境；只有解密的步驟拿得到傳輸私鑰，沒有簽署私鑰 |
 
 - 四個工作使用不同的執行機，前一個失敗就不會執行下一個。套件的長度與 SHA-256 由建置的工作直接交給後面的工作，不取自一起傳遞的檔案。
-- 套件與執行檔會存成這次執行的 `internal-package-…`，保留 30 天，供後續工作與發布後的指紋核對。**它不是發行檔**；若儲存庫公開，登入 GitHub 的人可能下載得到。
+- 工作之間以這次執行的 `internal-package-…` 傳遞套件，保留 7 天。公開儲存庫的這類檔案，登入 GitHub 的人就可能下載，因此**裡面只有加密後的 `package.enc`**，不含未加密的 MSI 或執行檔。
+- 加密綁定儲存庫、tag、commit、執行編號與次數，以及兩個檔案的長度與 SHA-256。任何一項不同、內容損毀或金鑰不對，都會在簽署或寫入 GitHub 之前停止，不會改用未加密的套件。
+- 檔名、長度、SHA-256 與更新清單的簽章仍會出現在公開的執行紀錄，它們不含套件內容。
 - 流程不建立、重指或刪除 tag，也不覆寫或刪除任何草稿與發行。
 - 簽署的是更新清單，**不是 Windows 的程式碼簽章**，安裝時系統可能顯示警告。
+
+### 傳輸金鑰
+
+**尚未設定**，因此 `check` 會拒絕發行。這是 RSA-3072 金鑰，只用來在工作之間傳遞套件，與簽署更新清單的 Ed25519 金鑰無關，不可共用。
+
+| 部分 | 位置 |
+|---|---|
+| 公鑰 | `packaging/windows/release-transport.mjs` 的 `PUBLIC_KEY`，可以公開 |
+| 私鑰 | GitHub 環境 `folderhelm-release` 與 `folderhelm-draft` 的密鑰 `FOLDERHELM_TRANSPORT_RSA_PKCS8_B64`，兩邊相同 |
+
+簽署私鑰只放在 `folderhelm-release`，**不可放進 `folderhelm-draft`**，否則可以寫入發行的工作也拿得到它。
+
+一次性設定由擁有者進行：
+
+1. 在 GitHub 建立 `folderhelm-draft` 環境，與 `folderhelm-release` 一樣只允許正式 tag 使用。**必須先建立**：流程第一次用到不存在的環境時，GitHub 會自動建立一個沒有任何限制的。
+2. 以已登入的 `gh` 執行下列指令。私鑰直接交給 `gh`，不顯示也不寫入檔案；兩個環境都設定成功後，才顯示公鑰。中途失敗就整段重做。
+3. 把顯示的公鑰填入 `PUBLIC_KEY`，提交到 `main`。
+
+```powershell
+@'
+const { generateKeyPairSync } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072 });
+const input = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+for (const name of ['folderhelm-release', 'folderhelm-draft']) {
+  const { status } = spawnSync('gh', ['secret', 'set', 'FOLDERHELM_TRANSPORT_RSA_PKCS8_B64', '--repo', 'Racious/FolderHelm', '--env', name], { input, stdio: ['pipe', 'inherit', 'inherit'] });
+  if (status !== 0) throw new Error(name);
+}
+console.log(publicKey.export({ format: 'der', type: 'spki' }).toString('base64'));
+'@ | node -
+```
+
+- **輪替**：確認沒有進行中的發行，再重做第 2、3 步。公鑰隨 tag 固定，因此輪替後，舊 tag 不能再重跑，須提高版號。私鑰不必備份，遺失就輪替。
+- **外洩**：拿到私鑰的人可以解開仍保留或先前被下載的 `package.enc`，但不能偽造更新清單的簽章。立即輪替，並刪除尚未公開版本的 `internal-package-…`。
 
 ### 發行前
 
@@ -489,29 +525,31 @@ node packaging\windows\release.mjs precheck --tag v0.1.1
 3. **互動桌面與跨日清理**：完成「互動驗收清單」與「隔離驗收清單」的其餘項目。
 4. **授權裁決**：處理 `THIRD-PARTY-NOTICES.md` 列出的未決事項，並決定聲明如何隨安裝套件提供。
 5. **版號與開關**：更新 `Cargo.toml` 與 `Cargo.lock` 的版號，並把 `src/update/download.rs` 與 `src/update/cleanup/startup.rs` 的 `ENABLED` 改為 `true`。`src/update/cleanup/startup/tests.rs` 有一項測試固定確認清理是關閉的，須一併更新。
-6. **更新說明**：把 `CHANGELOG.md` 這一版的標題由「未發布」改成日期，例如 `## 0.1.1（2027-01-31）`。內容會原樣成為發行說明，程式以純文字顯示。
-7. **核准**：在 `packaging/windows/release.mjs` 的 `APPROVALS` 填入這一版的版本與每一項的依據。只有審核過證據的人可以填寫；每一版都要重新填。
-8. 執行上面的 `precheck`，通過後推送到 `main`，等這個 commit 的 `verify` 通過，**再**推送同一個 commit 的 tag。兩者一起推送時，`check` 會因驗證尚未完成而失敗。
+6. **傳輸金鑰**：完成上面的一次性設定。
+7. **更新說明**：把 `CHANGELOG.md` 這一版的標題由「未發布」改成日期，例如 `## 0.1.1（2027-01-31）`。內容會原樣成為發行說明，程式以純文字顯示。
+8. **核准**：在 `packaging/windows/release.mjs` 的 `APPROVALS` 填入這一版的版本與每一項的依據。只有審核過證據的人可以填寫；每一版都要重新填。
+9. 執行上面的 `precheck`，通過後推送到 `main`，等這個 commit 的 `verify` 通過，**再**推送同一個 commit 的 tag。兩者一起推送時，`check` 會因驗證尚未完成而失敗。
 
-GitHub 端也須先由擁有者確認：`folderhelm-release` 環境只允許正式 tag 使用並需要核准，而且 tag 不能被重指或刪除。原始碼中的檢查擋不住能修改流程本身的人，這些設定才能。
+GitHub 端也須先由擁有者確認：`folderhelm-release` 與 `folderhelm-draft` 環境都只允許正式 tag 使用，前者需要核准，而且 tag 不能被重指或刪除。原始碼中的檢查擋不住能修改流程本身的人，這些設定才能。
 
 ### 公開前覆核
 
 1. `release` 的四個工作都成功，草稿的 tag、標題、更新說明正確，而且恰好有三個檔案。
 2. 從草稿下載三個檔案到空資料夾，以 `verify-update.mjs` 核對（見「簽署更新清單」）。
-3. 保存這次執行的 `internal-package-…`，其中的 `folderhelm.exe` 之後要用來核對指紋，30 天後無法再取得。
+3. 保存 `draft` 最後一步「以下載的套件核對候選指紋」的輸出，之後要用來核對指紋。執行檔本身只以密文傳遞，無法從 `internal-package-…` 取得。
 4. 確認沒有勾選預發行版，再由擁有者手動公開並設為最新版。
 
 ### 發布後
 
 1. 確認 [最新發行](https://github.com/Racious/FolderHelm/releases/latest) 是這一版，三個檔案都能不登入下載，再次以 `verify-update.mjs` 核對。
 2. 在隔離環境由前一個安裝版實際更新一次。**0.1.0 沒有自動更新，第一次必須手動下載並安裝**，因此第一次能實測的是由 0.1.1 更新到下一版。
-3. 依「舊版指紋」核對這一版的執行檔，加入下一版的 `RELEASES`。
+3. 確認上面保存的 `PackageSHA256` 與公開的更新清單相同，再核對安裝後的 `folderhelm.exe` 長度與 SHA-256 等於保存的 `Size` 與 `SHA256`。相符後，由「舊版指紋」的第 3 步繼續，加入下一版的 `RELEASES`。
 
 ### 失敗與重試
 
 | 停在 | 狀態 | 處理 |
 |---|---|---|
+| 顯示「加密套件無法解密」「沒有設定 FOLDERHELM_TRANSPORT…」或「不成對」 | 還沒有草稿 | 確認兩個環境的傳輸私鑰都與 `PUBLIC_KEY` 成對，再選「Re-run all jobs」。若金鑰無誤仍失敗，代表收到的內容不是這次建置的，先查明原因 |
 | `check`、`build`、`sign` | GitHub 上沒有草稿 | 暫時性的錯誤，或 `verify` 之後才通過：選「Re-run all jobs」。**不要用「Re-run failed jobs」**，它取不到前一次的套件，會直接失敗 |
 | `draft`，顯示「草稿 … 已保留」 | 草稿可能不完整，沒有公開 | 先查看草稿與紀錄。確認不需要後，由人刪除草稿，再選「Re-run all jobs」 |
 | `draft`，顯示「可能已留下草稿」 | 不確定是否已建立 | 先到發行頁確認，再依上一列處理 |
@@ -520,7 +558,7 @@ GitHub 端也須先由擁有者確認：`folderhelm-release` 環境只允許正�
 
 每次重跑都會重新建置，套件內容與簽章不會沿用。已公開的版本不可替換檔案，一律提高版號。
 
-離線測試，不連線，也不使用正式私鑰：
+離線測試，不連線，金鑰都是臨時產生的：
 
 ```powershell
 node packaging\windows\test-release.mjs

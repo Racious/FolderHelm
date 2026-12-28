@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { KEY_VARIABLE, OVERHEAD } from './release-transport.mjs';
 import { MANIFEST, SIGNATURE, packageName, sha256 } from './verify-update.mjs';
 
 const TOOLS = import.meta.dirname;
@@ -116,6 +117,16 @@ function registerTests() {
   const { privateKey } = generateKeyPairSync('ed25519');
   const secret = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
   const publicHex = Buffer.from(createPublicKey(privateKey).export({ format: 'jwk' }).x, 'base64url').toString('hex');
+  /** 臨時的傳輸金鑰。預設與正式的規格相同。 */
+  function transportPair(type = 'rsa', options = { modulusLength: 3072 }) {
+    const pair = generateKeyPairSync(type, options);
+    return {
+      publicText: pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+      privateText: pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
+    };
+  }
+  const transport = transportPair();
+  const otherTransport = transportPair();
   const work = path.join(root, '含 空白 與中文');
   const source = path.join(work, 'source');
   let count = 0;
@@ -161,6 +172,7 @@ function registerTests() {
   for (const file of ['Cargo.toml', 'Cargo.lock']) rewrite(file, setVersion(VERSION));
   for (const file of ['src/update/download.rs', 'src/update/cleanup/startup.rs']) rewrite(file, (text) => text.replace(/^const ENABLED: bool = \w+;/m, 'const ENABLED: bool = true;'));
   rewrite('packaging/windows/release.mjs', (text) => text.replace(/version: '[^']*', evidence: '[^']*'/g, `version: '${VERSION}', evidence: '測試'`));
+  rewrite('packaging/windows/release-transport.mjs', (text) => text.replace(/^const PUBLIC_KEY = '[^']*';/m, `const PUBLIC_KEY = '${transport.publicText}';`));
   fs.mkdirSync(path.join(source, 'src/update/verify'), { recursive: true });
   fs.writeFileSync(path.join(source, 'src/update/verify/production-public-key.hex'), publicHex);
   fs.writeFileSync(path.join(source, 'CHANGELOG.md'), `# 更新紀錄\n\n## 0.1.2（未發布）\n\n- 下一版\n\n## ${VERSION}（2027-01-31）\n\n${NOTES}\n\n## 0.1.0（2026-12-27）\n\n- 舊版\n`);
@@ -196,6 +208,8 @@ function registerTests() {
     GITHUB_REF_NAME: tag,
     GITHUB_WORKFLOW_REF: `Racious/FolderHelm/.github/workflows/release.yml@refs/tags/${tag}`,
     GITHUB_SHA: git(folder, 'rev-parse', 'HEAD'),
+    GITHUB_RUN_ID: '9001',
+    GITHUB_RUN_ATTEMPT: '2',
   });
   const release = (folder, args, env = runner(folder), flags = []) => execute(process.execPath, [...flags, path.join(folder, 'packaging/windows/release.mjs'), ...args], env);
   function refuses(result, pattern) {
@@ -351,6 +365,8 @@ function registerTests() {
       ['CHANGELOG.md', (text) => text.replace('0.1.1（2027-01-31）', '0.1.1（未發布）'), /沒有標示發行日期/], ['CHANGELOG.md', (text) => text.replace('2027-01-31', '2027-02-30'), /沒有標示發行日期/], ['CHANGELOG.md', (text) => text.replace('## 0.1.1（', '## 0.1.3（'), /恰好有一段 0\.1\.1/],
       ['CHANGELOG.md', (text) => `${text}\n## 0.1.1（2027-01-31）\n\n- 重複\n`, /恰好有一段 0\.1\.1/], ['CHANGELOG.md', notes(''), /沒有內容/], ['CHANGELOG.md', notes(' \n\t\n'), /沒有內容/], ['CHANGELOG.md', notes('新'.repeat(20001)), /超過 20000 字/],
       ['CHANGELOG.md', notes('- 說明\u202E反轉'), /不會顯示的字元/], ['CHANGELOG.md', notes('- 說明\u0007'), /不會顯示的字元/], ['CHANGELOG.md', notes('- \uFEFF說明'), /不會顯示的字元/],
+      ...['', 'AAAA', `${transport.publicText}\\n`, transportPair('rsa', { modulusLength: 2048 }).publicText, transportPair('ed25519', {}).publicText, transport.privateText]
+        .map((text) => ['packaging/windows/release-transport.mjs', (code) => code.replace(transport.publicText, () => text), text ? /傳輸公鑰不正確/ : /傳輸公鑰尚未設定/]),
       ...Array.from({ length: approvals }, (_, index) => [tool, (text) => nth(text, index, "version: '', evidence: ''"), /尚未核准：/]),
       [tool, (text) => nth(text, 0, "version: '0.1.0', evidence: '上一版'"), /尚未核准：授權/], [tool, (text) => nth(text, 0, `version: '${VERSION}', evidence: ' '`), /尚未核准：授權/],
     ];
@@ -490,45 +506,243 @@ function registerTests() {
 
   const read = (name) => fs.readFileSync(path.join(REPOSITORY, '.github/workflows', name), 'utf8').replaceAll('\r\n', '\n').replace(/^\s*#.*\n/gm, '');
 
-  test('工作流程的簽署與草稿指令，以 Windows PowerShell 原樣執行', () => {
-    const temp = fresh('runner');
-    fs.mkdirSync(temp);
-    fs.renameSync(package_, path.join(temp, 'package'));
-    const payload = fs.readFileSync(path.join(temp, 'package/folderhelm.exe'));
+  const payload = fs.readFileSync(path.join(package_, 'folderhelm.exe'));
+  const numbers = { size: bytes.length, sha256: sha256(bytes), 'payload-size': payload.length, 'payload-sha256': sha256(payload) };
+  const flags = (values) => Object.entries(values).flatMap(([name, value]) => [`--${name}`, String(value)]);
+  /** 以正式入口加密，回傳密文。 */
+  function sealed({ folder = source, env = {}, from = package_, values = numbers } = {}) {
+    const out = fresh('sealed');
+    const result = release(folder, ['encrypt', ...flags({ package: path.join(from, ASSET), payload: path.join(from, 'folderhelm.exe'), ...values, out })], { ...runner(folder), ...env });
+    assert.equal(result.status, 0, result.log);
+    assert.deepEqual(fs.readdirSync(out), ['package.enc']);
+    return fs.readFileSync(path.join(out, 'package.enc'));
+  }
+  /** 收到的 artifact。 */
+  function received(files) {
+    const folder = fresh('received');
+    fs.mkdirSync(folder);
+    for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(folder, name), content);
+    return folder;
+  }
+  function decrypt(folder, { env = {}, values = {}, key = transport.privateText } = {}) {
+    const out = fresh('opened');
+    const all = { ...runner(source), ...env };
+    if (key !== null) all[KEY_VARIABLE] = key;
+    const result = release(source, ['decrypt', ...flags({ folder, ...numbers, out, ...values })], all);
+    if (key) assert.ok(!result.log.includes(key), '輸出含有傳輸私鑰');
+    return { ...result, out };
+  }
+  /** 密文裡找不到原本內容的任何片段。 */
+  function assertHidden(content) {
+    for (const plain of [bytes, payload]) {
+      for (let at = 0; at + 32 <= plain.length; at += Math.ceil(plain.length / 50)) assert.ok(!content.includes(plain.subarray(at, at + 32)), '密文含有原本的內容');
+    }
+  }
+  /** 拒絕時沒有輸出，也沒有留下未完成的資料夾。 */
+  function refusesToOpen(result, pattern) {
+    refuses(result, pattern);
+    const name = path.basename(result.out);
+    assert.deepEqual(fs.readdirSync(work).filter((entry) => entry === name || entry.startsWith(`${name}.`)), []);
+  }
+
+  test('加密後只有一個檔案，解密後逐位元組相同，而且每次都不同', () => {
+    const first = sealed();
+    assert.equal(first.length, bytes.length + payload.length + OVERHEAD);
+    assertHidden(first);
+    const second = sealed();
+    // 包住的金鑰、nonce 與內容都要重新產生。
+    for (const [start, end] of [[8, 392], [392, 404], [404, first.length]]) assert.ok(!first.subarray(start, end).equals(second.subarray(start, end)));
+    for (const content of [first, second]) {
+      const result = decrypt(received({ 'package.enc': content }));
+      assert.equal(result.status, 0, result.log);
+      assert.deepEqual(fs.readdirSync(result.out).sort(), [ASSET, 'folderhelm.exe'].sort());
+      assert.ok(fs.readFileSync(path.join(result.out, ASSET)).equals(bytes));
+      assert.ok(fs.readFileSync(path.join(result.out, 'folderhelm.exe')).equals(payload));
+    }
+  });
+
+  test('加密前的任何不符都不產生輸出', () => {
+    const out = fresh('refused');
+    const renamed = received({ 'FolderHelm-test.msi': bytes });
+    const base = { package: path.join(package_, ASSET), payload: path.join(package_, 'folderhelm.exe'), ...numbers, out };
+    for (const [change, pattern, env] of [
+      [{ sha256: 'a'.repeat(64) }, /與建置時不同/], [{ 'payload-sha256': 'a'.repeat(64) }, /與建置時不同/], [{ size: bytes.length + 1 }, /與建置時不同/], [{ 'payload-size': payload.length - 1 }, /與建置時不同/],
+      [{ payload: path.join(package_, ASSET) }, /與建置時不同/], [{ payload: path.join(package_, 'missing.exe') }, /無法開啟/], [{ package: path.join(renamed, 'FolderHelm-test.msi') }, /檔名必須是/],
+      [{ size: '01' }, /--size 不正確/], [{ 'payload-size': 512 * 1024 * 1024 + 1 }, /--payload-size 不正確/], [{ sha256: 'A'.repeat(64) }, /--sha256 不正確/], [{ out: package_ }, /輸出資料夾已存在/],
+      [{ out: path.join(out, 'nested') }, /上一層不存在/], [{}, /沒有這次執行的編號/, { GITHUB_RUN_ID: '' }], [{}, /沒有這次執行的編號/, { GITHUB_RUN_ATTEMPT: '0' }], [{}, /只能由正式儲存庫/, { GITHUB_REPOSITORY: 'other/FolderHelm' }],
+    ]) {
+      refuses(release(source, ['encrypt', ...flags({ ...base, ...change })], { ...runner(source), ...env }), pattern);
+      assert.ok(!fs.existsSync(out));
+    }
+  });
+
+  test('缺鑰、錯鑰、損毀、調包、重放與多餘的檔案都無法解密，也沒有輸出', () => {
+    const good = sealed();
+    const only = (content) => received({ 'package.enc': content });
+    const folder = only(good);
+    for (const [key, pattern] of [
+      [null, /沒有設定 FOLDERHELM_TRANSPORT/], ['', /沒有設定 FOLDERHELM_TRANSPORT/], [otherTransport.privateText, /不成對/],
+      // 更新簽署的私鑰、公鑰、過短的金鑰，以及前後多出內容的金鑰，都不能代替。
+      ...[secret, transport.publicText, transportPair('rsa', { modulusLength: 2048 }).privateText, `${transport.privateText}\n`, `${transport.privateText.slice(0, -8)}`, 'not a key'].map((text) => [text, /必須是標準 Base64 編碼的 RSA-3072/]),
+    ]) refusesToOpen(decrypt(folder, { key }), pattern);
+
+    const at = (index) => { const copy = Buffer.from(good); copy[index < 0 ? copy.length + index : index] ^= 1; return copy; };
+    // 標記、包住的金鑰、nonce、MSI、執行檔與驗證碼。
+    for (const index of [0, 8, 391, 392, 403, 404, 404 + bytes.length, -17, -16, -1]) refusesToOpen(decrypt(only(at(index))), /無法解密/);
+    for (const content of [Buffer.alloc(0), good.subarray(0, 8), good.subarray(0, -1), good.subarray(1), Buffer.concat([good, Buffer.from([0])]), bytes]) refusesToOpen(decrypt(only(content)), /長度/);
+
+    // 其他執行、其他次數、其他 commit 的密文，即使內容相同也不接受。
+    for (const env of [{ GITHUB_RUN_ID: '9002' }, { GITHUB_RUN_ATTEMPT: '1' }]) {
+      refusesToOpen(decrypt(only(sealed({ env }))), /無法解密/);
+      refusesToOpen(decrypt(folder, { env }), /無法解密/);
+    }
+    const moved = variant((copy) => fs.appendFileSync(path.join(copy, 'README.md'), 'x') ?? git(copy, 'add', '.'));
+    refusesToOpen(decrypt(only(sealed({ folder: moved }))), /無法解密/);
+    // 知道公鑰的人自行加密的另一份套件：長度相同也不接受。
+    const fake = received({ [ASSET]: at(500).subarray(0, bytes.length), 'folderhelm.exe': payload });
+    const forged = sealed({ from: fake, values: { ...numbers, sha256: sha256(fs.readFileSync(path.join(fake, ASSET))) } });
+    refusesToOpen(decrypt(only(forged)), /無法解密/);
+    // 後面的工作拿到的數值被更動。
+    for (const values of [{ sha256: 'a'.repeat(64) }, { 'payload-sha256': 'a'.repeat(64) }]) refusesToOpen(decrypt(folder, { values }), /無法解密/);
+    refusesToOpen(decrypt(folder, { values: { size: bytes.length + 1, 'payload-size': payload.length - 1 } }), /無法解密/);
+    refusesToOpen(decrypt(folder, { values: { size: bytes.length + 1 } }), /長度不符/);
+
+    const nested = received({});
+    fs.mkdirSync(path.join(nested, 'package.enc'));
+    const linked = received({});
+    fs.symlinkSync(folder, path.join(linked, 'package.enc'), 'junction');
+    for (const place of [received({}), received({ 'package.enc': good, [ASSET]: bytes }), received({ 'package.enc': good, 'folderhelm.exe': payload }), received({ 'package.enc': good, 'z.exe': payload }), received({ 'other.enc': good }), received({ [ASSET]: bytes, 'folderhelm.exe': payload }), nested, linked, path.join(work, 'missing')]) {
+      refusesToOpen(decrypt(place), /必須恰好是 package\.enc/);
+    }
+    refuses(decrypt(folder, { values: { out: package_ } }), /輸出資料夾已存在/);
+  });
+
+  const jobsOf = (text) => Object.fromEntries(text.split(/^jobs:\n/m)[1].split(/^(?= {2}\w+:$)/m).map((job) => [/^ {2}(\w+):/.exec(job)[1], job]));
+  const steps = (job) => job.split(/^ {4}steps:\n/m)[1].split(/^(?= {6}- )/m);
+
+  /**
+   * 依工作流程檔執行加密之後的每一步。每個工作有自己的暫存資料夾，彼此只透過上傳的檔案與輸出傳遞。
+   * 環境變數完全依檔案的 env 給予。`change` 可以更動一個工作收到的內容或密鑰。建置本身由 test-release.ps1 測試。
+   */
+  function runWorkflow(change = {}) {
     const github = fresh('github');
     fs.writeFileSync(github, JSON.stringify({ next: 100, tag: commit, releases: [], runs: [], faults: {}, log: [] }));
-    const output = fresh('output');
-    const env = {
-      ...runner(source), RUNNER_TEMP: temp, GITHUB_OUTPUT: output,
-      FH_ASSET: ASSET, FH_SIZE: String(bytes.length), FH_SHA256: sha256(bytes), FH_PAYLOAD_SIZE: String(payload.length), FH_PAYLOAD_SHA256: sha256(payload),
+    const jobs = jobsOf(read('release.yml'));
+    const context = {
+      'github.run_id': '9001', 'github.run_attempt': '2', 'github.token': TOKEN,
+      'steps.package.outputs.asset': ASSET, 'steps.package.outputs.size': bytes.length, 'steps.package.outputs.sha256': sha256(bytes),
+      'steps.package.outputs.payload_size': payload.length, 'steps.package.outputs.payload_sha256': sha256(payload),
     };
-    const text = read('release.yml');
-    let executed = 0;
-    for (const [, command] of text.slice(text.indexOf('\n  sign:\n')).matchAll(/^ +run: (.*)$/gm)) {
-      const extra = {};
-      if (command.includes('sign-update.mjs')) extra.FOLDERHELM_UPDATE_ED25519_PKCS8_B64 = secret;
-      if (command.includes('release.mjs draft')) {
-        extra.FH_SIGNATURE = /^signature=(.*)$/m.exec(fs.readFileSync(output, 'utf8'))[1];
-        Object.assign(extra, { GITHUB_TOKEN: TOKEN, FH_FAKE_GITHUB: github, NODE_OPTIONS: `--import=${pathToFileURL(import.meta.filename).href}` });
+    const run = { executed: [], uploads: new Map(), log: '', failed: undefined };
+    for (const name of ['build', 'sign', 'draft']) {
+      const temp = fresh(`runner-${name}`);
+      fs.mkdirSync(temp);
+      const output = path.join(temp, 'output');
+      fs.writeFileSync(output, '');
+      const secrets = { FOLDERHELM_UPDATE_ED25519_PKCS8_B64: secret, [KEY_VARIABLE]: transport.privateText, ...change[name]?.secrets };
+      const local = { ...context, 'runner.temp': temp, ...Object.fromEntries(Object.entries(secrets).map(([key, value]) => [`secrets.${key}`, value])) };
+      const evaluate = (text) => text.replace(/\$\{\{ (.*?) \}\}/g, (_, expression) => {
+        assert.ok(Object.hasOwn(local, expression), `${name} 不應該使用 ${expression}`);
+        return local[expression];
+      });
+      const envOf = (text, indent) => {
+        const block = new RegExp(`^ {${indent}}env:\\n((?: {${indent + 2}}.*\\n)+)`, 'm').exec(text)?.[1] ?? '';
+        return Object.fromEntries(block.trim().split(/\n\s*/).filter(Boolean).map((line) => [line.split(': ')[0], evaluate(line.slice(line.indexOf(': ') + 2))]));
+      };
+      const jobEnv = envOf(jobs[name].split(/^ {4}steps:\n/m)[0], 4);
+      let list = steps(jobs[name]);
+      if (name === 'build') {
+        // 從正式建置完成的地方開始。
+        fs.mkdirSync(path.join(temp, 'package'));
+        // 不用 cpSync：Node 22 在含中文的路徑會異常結束。
+        for (const file of [ASSET, 'folderhelm.exe']) fs.copyFileSync(path.join(package_, file), path.join(temp, 'package', file));
+        const built = list.findIndex((step) => step.includes('-BuildTo'));
+        assert.ok(built > 0);
+        list = list.slice(built + 1);
       }
-      const result = execute(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference = 'stop'; ${command}; if ($LASTEXITCODE) { exit $LASTEXITCODE }`], { ...env, ...extra }, { cwd: source });
-      assert.equal(result.status, 0, `${command}\n${result.log}`);
-      assert.ok(!result.log.includes(secret) && !result.log.includes(TOKEN), '輸出含有密鑰');
-      executed += 1;
+      for (const step of list) {
+        const action = /uses: actions\/([\w-]+)@/.exec(step)?.[1];
+        if (action?.endsWith('-artifact')) {
+          const artifact = evaluate(/^ {10}name: (.*)$/m.exec(step)[1]);
+          const place = path.normalize(evaluate(/^ {10}path: (.*)$/m.exec(step)[1]));
+          if (action === 'upload-artifact') {
+            const files = fs.statSync(place).isDirectory() ? fs.readdirSync(place).map((file) => path.join(place, file)) : [place];
+            run.uploads.set(artifact, Object.fromEntries(files.map((file) => [path.basename(file), fs.readFileSync(file)])));
+          } else {
+            const files = run.uploads.get(artifact);
+            assert.ok(files, `沒有 ${artifact}`);
+            fs.mkdirSync(place);
+            for (const [file, content] of Object.entries(change[name]?.receive?.(files) ?? files)) fs.writeFileSync(path.join(place, file), content);
+          }
+        }
+        const command = /^ +run: (.*)$/m.exec(step)?.[1];
+        if (!command) continue;
+        const env = { ...runner(source), RUNNER_TEMP: temp, GITHUB_OUTPUT: output, ...jobEnv, ...envOf(step, 8) };
+        if (command.includes('release.mjs draft')) Object.assign(env, { FH_FAKE_GITHUB: github, NODE_OPTIONS: `--import=${pathToFileURL(import.meta.filename).href}` });
+        const result = execute(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference = 'stop'; ${command}; if ($LASTEXITCODE) { exit $LASTEXITCODE }`], env, { cwd: source });
+        run.log += result.log;
+        const label = `${name}:${/([\w-]+\.(?:mjs|ps1)(?: [a-z]+)?)/.exec(command)[1]}`;
+        if (result.status !== 0) { run.failed = label; break; }
+        run.executed.push(label);
+      }
+      if (run.failed) break;
+      for (const line of fs.readFileSync(output, 'utf8').split('\n').filter(Boolean)) local[`steps.signature.outputs.${line.split('=')[0]}`] = line.split('=')[1];
+      // 下一個工作只拿得到宣告的輸出。
+      for (const key of Object.keys(context)) if (key.startsWith('steps.')) delete context[key];
+      const declared = /^ {4}outputs:\n((?: {6}.*\n)+)/m.exec(jobs[name])?.[1] ?? '';
+      for (const [, key, value] of declared.matchAll(/^ {6}(\w+): (.*)$/gm)) context[`needs.${name}.outputs.${key}`] = evaluate(value);
     }
-    assert.equal(executed, 7);
-    const { releases } = JSON.parse(fs.readFileSync(github, 'utf8'));
-    assert.equal(releases.length, 1);
-    assert.equal(releases[0].draft, true);
-    assert.deepEqual(releases[0].assets.map((asset) => asset.name).sort(), NAMES);
-    fs.renameSync(path.join(temp, 'package'), package_);
+    for (const text of [secret, transport.privateText, otherTransport.privateText, TOKEN]) assert.ok(!run.log.includes(text), '輸出含有密鑰');
+    // 不論成功或失敗，上傳的都只有密文。
+    assert.equal(run.uploads.size, 1);
+    for (const files of run.uploads.values()) {
+      assert.deepEqual(Object.keys(files), ['package.enc']);
+      assertHidden(files['package.enc']);
+    }
+    const { releases, log } = JSON.parse(fs.readFileSync(github, 'utf8'));
+    return { ...run, releases, posts: log.filter((call) => call.method === 'POST').length };
+  }
+  const SIGNED = ['build:release.mjs encrypt', 'sign:release.mjs check', 'sign:release.mjs decrypt', 'sign:release.ps1', 'sign:sign-update.mjs', 'sign:verify-update.mjs', 'sign:release.mjs signature'];
+
+  test('依工作流程由加密執行到草稿：只上傳密文，草稿恰好是原本的三個檔案', () => {
+    const run = runWorkflow();
+    assert.equal(run.failed, undefined, run.log);
+    assert.deepEqual(run.executed, [...SIGNED, 'draft:release.mjs decrypt', 'draft:release.mjs draft', 'draft:release.ps1']);
+    assert.equal(run.releases.length, 1);
+    assert.equal(run.releases[0].draft, true);
+    assert.deepEqual(run.releases[0].assets.map((asset) => asset.name).sort(), NAMES);
+    for (const asset of run.releases[0].assets) assert.ok(Buffer.from(asset.content, 'base64').equals(fs.readFileSync(path.join(signed, asset.name))), asset.name);
+  });
+
+  test('依工作流程執行時，解密失敗就不會簽署，也不會寫入 GitHub', () => {
+    const damage = (files) => { const content = Buffer.from(files['package.enc']); content[content.length >> 1] ^= 1; return { 'package.enc': content }; };
+    const replay = sealed({ env: { GITHUB_RUN_ATTEMPT: '1' } });
+    const cases = [
+      [{ secrets: { [KEY_VARIABLE]: '' } }, /沒有設定 FOLDERHELM_TRANSPORT/], [{ secrets: { [KEY_VARIABLE]: otherTransport.privateText } }, /不成對/], [{ receive: damage }, /無法解密/],
+      [{ receive: () => ({ 'package.enc': replay }) }, /無法解密/], [{ receive: (files) => ({ ...files, [ASSET]: bytes }) }, /必須恰好是/],
+    ];
+    for (const [change, pattern] of cases) {
+      const run = runWorkflow({ sign: change });
+      assert.equal(run.failed, 'sign:release.mjs decrypt', run.log);
+      assert.match(run.log, pattern);
+      assert.deepEqual(run.executed, SIGNED.slice(0, 2));
+      assert.equal(run.posts, 0);
+    }
+    // sign 正常、只有 draft 收到的不對。
+    for (const [change, pattern] of cases.slice(1, 3)) {
+      const run = runWorkflow({ draft: change });
+      assert.equal(run.failed, 'draft:release.mjs decrypt', run.log);
+      assert.match(run.log, pattern);
+      assert.deepEqual(run.executed, SIGNED);
+      assert.equal(run.posts, 0);
+    }
   });
 
   test('工作流程的觸發、權限、密鑰與順序', () => {
     const text = read('release.yml');
     assert.match(text, /^on:\n {2}push:\n {4}tags: \['v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'\]\n\npermissions: \{\}\n/m);
     assert.match(text, /^concurrency:\n {2}group: release-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: false\n/m);
-    const jobs = Object.fromEntries(text.split(/^jobs:\n/m)[1].split(/^(?= {2}\w+:$)/m).map((job) => [/^ {2}(\w+):/.exec(job)[1], job]));
+    const jobs = jobsOf(text);
     assert.deepEqual(Object.keys(jobs), ['check', 'build', 'sign', 'draft']);
     const permissions = (job) => /^ {4}permissions:\n((?: {6}.*\n)+)/m.exec(job)[1].trim().split(/\n\s*/);
     assert.deepEqual(permissions(jobs.check), ['contents: read', 'actions: read']);
@@ -543,14 +757,13 @@ function registerTests() {
     assert.equal(text.match(/^\s+if: /gm).length, 1);
     assert.match(jobs.check, /if: github\.repository == 'Racious\/FolderHelm' && github\.event_name == 'push' && github\.ref_type == 'tag'\n/);
 
-    const steps = (job) => job.split(/^ {4}steps:\n/m)[1].split(/^(?= {6}- )/m);
     for (const [name, job] of Object.entries(jobs)) {
       assert.match(job, /^ {4}runs-on: windows-2022$/m);
       assert.match(job, /^ {4}timeout-minutes: \d+$/m);
       // 取出內容後，先重新核對才做任何事。
       const list = steps(job);
       const position = (pattern) => list.findIndex((step) => pattern.test(step));
-      const gate = name === 'draft' ? position(/release\.mjs draft/) : position(/release\.mjs check\n/);
+      const gate = name === 'draft' ? position(/release\.mjs decrypt/) : position(/release\.mjs check\n/);
       assert.ok(gate >= 0);
       for (const step of list.slice(0, gate)) assert.match(step, /^ {6}- uses: actions\/(checkout|setup-node|download-artifact)@/);
       assert.match(list[0], /persist-credentials: false\n[^]*fetch-depth: 0/);
@@ -559,14 +772,17 @@ function registerTests() {
     // 指令裡沒有代入任何運算式。
     for (const [, command] of text.matchAll(/^\s+run: (.*)$/gm)) assert.doesNotMatch(command, /\$\{\{|^[|>]/);
 
-    // 私鑰只在一個步驟；寫入權杖只在建立草稿的步驟。
-    assert.equal(text.match(/secrets\./g).length, 1);
-    assert.equal(text.match(/environment:/g).length, 1);
+    // 簽署私鑰只在簽署的步驟，傳輸私鑰只在兩個解密的步驟；每個步驟最多一種，而且都不是 Action。寫入權杖只在建立草稿的步驟。
+    const holders = Object.entries(jobs).flatMap(([name, job]) => steps(job).filter((step) => step.includes('secrets.')).map((step) => {
+      assert.doesNotMatch(step, /uses:|github\.token/);
+      assert.equal(step.match(/secrets\./g).length, 1);
+      return `${name} ${/secrets\.(\w+)/.exec(step)[1]} ${/run: node packaging\/windows\/(\S+(?: [a-z]+)?) /.exec(step)[1]}`;
+    }));
+    assert.deepEqual(holders, ['sign FOLDERHELM_TRANSPORT_RSA_PKCS8_B64 release.mjs decrypt', 'sign FOLDERHELM_UPDATE_ED25519_PKCS8_B64 sign-update.mjs', 'draft FOLDERHELM_TRANSPORT_RSA_PKCS8_B64 release.mjs decrypt']);
+    assert.equal(text.match(/secrets\b/g).length, holders.length);
+    assert.equal(text.match(/environment:/g).length, 2);
     assert.match(jobs.sign, /^ {4}environment: folderhelm-release$/m);
-    const signing = steps(jobs.sign).filter((step) => step.includes('secrets.'));
-    assert.equal(signing.length, 1);
-    assert.match(signing[0], /run: node packaging\/windows\/sign-update\.mjs /);
-    assert.doesNotMatch(signing[0], /uses:/);
+    assert.match(jobs.draft, /^ {4}environment: folderhelm-draft$/m);
     assert.equal(text.match(/github\.token/g).length, 2);
     assert.match(steps(jobs.check).find((step) => step.includes('github.token')), /release\.mjs evidence/);
     assert.match(steps(jobs.draft).find((step) => step.includes('github.token')), /release\.mjs draft/);
@@ -575,6 +791,11 @@ function registerTests() {
     const artifacts = [...text.matchAll(/name: (internal-.*)/g)].map((match) => match[1]);
     assert.deepEqual(artifacts, Array(3).fill('internal-package-${{ github.run_id }}-${{ github.run_attempt }}'));
     assert.doesNotMatch(text, /run-id:|github-token:|repository:/);
+    // 唯一的上傳是加密後的那一個檔案，不是資料夾，也沒有萬用字元。
+    const uploads = [...text.matchAll(/uses: actions\/upload-artifact@.*\n {8}with:\n((?: {10}.*\n)+)/g)].map((match) => /^ {10}path: (.*)$/m.exec(match[1])[1]);
+    assert.deepEqual(uploads, ['${{ runner.temp }}/transport/package.enc']);
+    assert.equal(text.match(/upload-artifact@/g).length, 1);
+    assert.doesNotMatch(text, /GITHUB_STEP_SUMMARY|GITHUB_ENV/);
 
     const verify = read('verify.yml');
     assert.doesNotMatch(verify, /secrets\.|environment:|write/);

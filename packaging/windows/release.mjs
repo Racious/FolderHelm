@@ -6,15 +6,20 @@
 // 其餘由 .github/workflows/release.yml 依序執行：
 //   check                  這次執行是否為正式儲存庫的 tag，內容是否可以發行。不連線
 //   evidence               這個 commit 的自動驗證是否通過，版本是否還沒有公開。唯讀
+//   encrypt --package --payload --size --sha256 --payload-size --payload-sha256 --out
+//                          把 MSI 與執行檔加密成一個檔案，只有它可以交給 artifact
+//   decrypt --folder --size --sha256 --payload-size --payload-sha256 --out
+//                          驗證並解密，還原成原本的兩個檔案
 //   signature --folder     核對簽署好的三個檔案，交出簽章
 //   draft --package --signature --size --sha256 --out
 //                          建立草稿、上傳，再全部下載回來核對
 //
-// 後兩個需要權限的指令只從環境變數 GITHUB_TOKEN 取得權杖。
+// evidence 與 draft 只從環境變數 GITHUB_TOKEN 取得權杖，decrypt 只從 FOLDERHELM_TRANSPORT_RSA_PKCS8_B64 取得私鑰。
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { OVERHEAD, open, seal, takeTransportKey, transportKey } from './release-transport.mjs';
 import {
   MANIFEST, MAX_PACKAGE_SIZE, Refused, SIGNATURE,
   manifestFor, packageName, readArguments, readFile, sha256, verifyUpdate, versionOf,
@@ -25,6 +30,10 @@ const API = `https://api.github.com/repos/${REPOSITORY}`;
 const UPLOADS = `https://uploads.github.com/repos/${REPOSITORY}`;
 /** GitHub 存放附件的主機，與 src/update/download.rs 相同。 */
 const ASSET_HOST = 'release-assets.githubusercontent.com';
+/** 工作之間唯一傳遞的檔案。 */
+const TRANSPORT_FILE = 'package.enc';
+/** 執行檔在套件資料夾中的名稱，與 release.ps1 相同。 */
+const PAYLOAD_NAME = 'folderhelm.exe';
 const ROOT = path.join(import.meta.dirname, '../..');
 /** 與 src/update.rs 的 `MAX_NOTES_CHARS` 相同。 */
 const MAX_NOTES_CHARS = 20_000;
@@ -86,11 +95,13 @@ export function blockersOf(tag) {
     if (found.length !== 1) blockers.push(`${file} 找不到唯一的開關`);
     else if (found[0] !== 'const ENABLED: bool = true;') blockers.push(`${name}的正式開關沒有開啟（${file}）`);
   }
-  try {
-    notesOf(read('CHANGELOG.md'), version);
-  } catch (error) {
-    if (!(error instanceof Refused)) throw error;
-    blockers.push(error.message);
+  for (const inspect of [() => notesOf(read('CHANGELOG.md'), version), transportKey]) {
+    try {
+      inspect();
+    } catch (error) {
+      if (!(error instanceof Refused)) throw error;
+      blockers.push(error.message);
+    }
   }
   for (const approval of APPROVALS) {
     if (approval.version !== version || !approval.evidence.trim()) blockers.push(`尚未核准：${approval.name}`);
@@ -188,6 +199,62 @@ async function evidence() {
   const { status } = await send(token, 'GET', `${API}/releases/tags/${tag}`);
   ensure(status === 404, status === 200 ? `${tag} 已經公開` : `無法確認 ${tag} 是否已經公開（${status}）`);
   return { tag, version, commit, verified: latest.id };
+}
+
+const TRANSPORT_ARGUMENTS = ['size', 'sha256', 'payload-size', 'payload-sha256', 'out'];
+
+/** 加密的依據：這次執行的環境，加上建置的工作直接交出的數值。 */
+function bindingOf(args, { tag, commit }) {
+  const { GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt } = process.env;
+  ensure([run, attempt].every((value) => /^[1-9]\d{0,19}$/.test(value ?? '')), '沒有這次執行的編號');
+  for (const name of ['size', 'payload-size']) {
+    ensure(/^[1-9]\d{0,9}$/.test(args[name]) && Number(args[name]) <= MAX_PACKAGE_SIZE, `--${name} 不正確`);
+  }
+  for (const name of ['sha256', 'payload-sha256']) ensure(/^[0-9a-f]{64}$/.test(args[name]), `--${name} 不正確`);
+  return {
+    repository: REPOSITORY, tag, commit, run, attempt,
+    size: args.size, sha256: args.sha256, payloadSize: args['payload-size'], payloadSha256: args['payload-sha256'],
+  };
+}
+
+/** 在旁邊的新資料夾寫完才改名，輸出位置不會出現未完成的內容。 */
+function writeFolder(folder, contents) {
+  const out = path.resolve(folder);
+  ensure(!fs.existsSync(out), '輸出資料夾已存在');
+  ensure(fs.existsSync(path.dirname(out)), '輸出資料夾的上一層不存在');
+  const staging = fs.mkdtempSync(`${out}.`);
+  try {
+    for (const [name, content] of contents) fs.writeFileSync(path.join(staging, name), content, { flag: 'wx' });
+    fs.renameSync(staging, out);
+  } catch (error) {
+    fs.rmSync(staging, { recursive: true, force: true, maxRetries: 5 });
+    throw error;
+  }
+}
+
+function encrypt() {
+  const args = readArguments(['package', 'payload', ...TRANSPORT_ARGUMENTS]);
+  const checked = check();
+  const binding = bindingOf(args, checked);
+  ensure(path.basename(args.package) === packageName(checked.version), `套件的檔名必須是 ${packageName(checked.version)}`);
+  const sealed = seal(binding, readFile(args.package, 1, MAX_PACKAGE_SIZE), readFile(args.payload, 1, MAX_PACKAGE_SIZE));
+  writeFolder(args.out, [[TRANSPORT_FILE, sealed]]);
+  return { ...checked, file: TRANSPORT_FILE, size: sealed.length, sha256: sha256(sealed) };
+}
+
+function decrypt() {
+  // 先取出私鑰，之後啟動的 git 才拿不到。
+  const key = takeTransportKey();
+  const args = readArguments(['folder', ...TRANSPORT_ARGUMENTS]);
+  const checked = check();
+  const binding = bindingOf(args, checked);
+  const entries = fs.existsSync(args.folder) ? fs.readdirSync(args.folder, { withFileTypes: true }) : [];
+  ensure(entries.length === 1 && entries[0].name === TRANSPORT_FILE && entries[0].isFile(), `收到的內容必須恰好是 ${TRANSPORT_FILE}`);
+  const sealed = readFile(path.join(args.folder, TRANSPORT_FILE), 1, 2 * MAX_PACKAGE_SIZE + OVERHEAD);
+  const { msi, payload } = open(key, binding, sealed);
+  // 檔名由版本決定，不取自收到的內容。
+  writeFolder(args.out, [[packageName(checked.version), msi], [PAYLOAD_NAME, payload]]);
+  return checked;
 }
 
 /** 核對簽署好的三個檔案，把簽章交給下一個工作。清單可由套件重新算出，不必另外傳遞。 */
@@ -318,7 +385,7 @@ async function draft() {
 
 const COMMANDS = {
   precheck: () => precheck(readArguments(['tag']).tag),
-  check, evidence, signature, draft,
+  check, evidence, encrypt, decrypt, signature, draft,
 };
 
 if (path.basename(process.argv[1] ?? '').toLowerCase() === 'release.mjs') {
