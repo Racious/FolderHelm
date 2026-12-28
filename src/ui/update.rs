@@ -15,9 +15,9 @@ use gpui::{
 
 use super::{browser::Browser, open_window_with, settings::SettingsWindow, theme};
 use crate::update::{
-    CHECK_TIMEOUT, CheckError, GitHubReleases, Outcome, RELEASE_PAGE, Release, ReleaseSource,
-    Version, evaluate,
-    integration::{UpdateBackend, WindowsUpdates},
+    CHECK_TIMEOUT, CheckError, Outcome, RELEASE_PAGE, Release, ReleaseSource, Version, evaluate,
+    integration::UpdateBackend,
+    pack::Updates,
     preferences::{FilePreferences, PreferenceStore, should_prompt, skip, stop_skipping},
     state::{CheckState, Origin, Phase},
 };
@@ -81,9 +81,9 @@ impl UpdateServices {
     pub fn production() -> Self {
         Self {
             current: Version::current(),
-            source: Arc::new(GitHubReleases),
+            source: Arc::new(Updates),
             preferences: Arc::new(FilePreferences::for_current_user()),
-            backend: Arc::new(WindowsUpdates),
+            backend: Arc::new(Updates),
             open_page: Rc::new(|url, cx| cx.open_url(url)),
             quit: Rc::new(|cx| cx.quit()),
         }

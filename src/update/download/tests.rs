@@ -19,13 +19,13 @@ const ASSET: &str =
 const QUERY: &str = "?sp=r&sig=SECRET%2Btoken%3D&rscd=attachment%3B+filename%3Da.msi";
 
 /// 依序送出的片段，每段之前先等待。
-type Reply = Vec<(Duration, Vec<u8>)>;
+pub(in crate::update) type Reply = Vec<(Duration, Vec<u8>)>;
 
 fn raw(text: impl AsRef<[u8]>) -> Reply {
     vec![(Duration::ZERO, text.as_ref().to_vec())]
 }
 
-fn ok(body: impl AsRef<[u8]>) -> Reply {
+pub(in crate::update) fn ok(body: impl AsRef<[u8]>) -> Reply {
     let body = body.as_ref();
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -40,20 +40,20 @@ fn unsized_ok(body: impl AsRef<[u8]>) -> Reply {
     raw([head, body.as_ref()].concat())
 }
 
-fn status(code: u16) -> Reply {
+pub(in crate::update) fn status(code: u16) -> Reply {
     raw(format!(
         "HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     ))
 }
 
-fn moved(to: &str) -> Reply {
+pub(in crate::update) fn moved(to: &str) -> Reply {
     raw(format!(
         "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     ))
 }
 
 /// 依序以準備好的內容回應每次連線，並記下收到的請求。
-struct Server {
+pub(in crate::update) struct Server {
     port: u16,
     requests: Arc<Mutex<Vec<String>>>,
     /// 程式以為自己連到的主機與路徑。
@@ -61,7 +61,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(replies: Vec<Reply>) -> Self {
+    pub(in crate::update) fn new(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -102,7 +102,7 @@ impl Server {
         Self::new(documents.into_iter().chain(replies).collect())
     }
 
-    fn paths(&self) -> Vec<String> {
+    pub(in crate::update) fn paths(&self) -> Vec<String> {
         self.places
             .borrow()
             .iter()

@@ -1,0 +1,31 @@
+name: velopack-acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: velopack-acceptance
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.repository == 'Racious/FolderHelm' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+      - run: .\packaging\windows\pack.ps1 -Acceptance
+      - run: cargo test --locked --lib --features acceptance verifies_real_upgrade_without_installing -- --ignored
+      - run: .\packaging\windows\vp-acceptance.ps1 -Execute
+        timeout-minutes: 20

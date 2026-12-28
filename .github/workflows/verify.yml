@@ -59,18 +59,6 @@ jobs:
       - name: 正式建置
         run: cargo build --release --locked
         timeout-minutes: 60
-      - name: 打包測試
-        run: .\packaging\windows\test.ps1
-        timeout-minutes: 10
-      - name: 候選指紋測試
-        run: .\packaging\windows\test-assistant-fingerprint.ps1
-        timeout-minutes: 10
-      - name: 簽署測試（臨時金鑰）
-        run: node packaging/windows/test-sign-update.mjs
-        timeout-minutes: 10
-      - name: 發行套件測試
-        run: .\packaging\windows\test-release.ps1
-        timeout-minutes: 10
-      - name: 發行檢查與草稿測試（不連線）
-        run: node packaging/windows/test-release.mjs
-        timeout-minutes: 10
+      - run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - run: .\packaging\windows\collect-notices.ps1 -Check
+      - run: node --test packaging/windows/vp-release.test.mjs

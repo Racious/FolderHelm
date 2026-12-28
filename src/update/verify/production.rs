@@ -1,7 +1,7 @@
 //! 正式的更新公鑰，隨程式編譯。執行時不讀取任何外部來源。
 //!
 //! 公鑰只有 `production-public-key.hex` 這一份，發行端的簽署工具也用它核對私鑰。
-//! 內建公鑰不代表已開放更新，開關見 `update::download`。
+//! Velopack 使用本公鑰。舊 MSI 更新開關只影響原本的 MSI 流程。
 
 /// Ed25519 公鑰。檔案必須恰好是 64 個小寫十六進位字元，否則無法編譯。
 pub(in crate::update) const PUBLIC_KEY: [u8; 32] =

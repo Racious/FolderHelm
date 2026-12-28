@@ -1,0 +1,27 @@
+[package]
+name = "folderhelm-velopack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "FolderHelm 的 Velopack 隔離原型；不安裝、不連線，也不取代正式更新"
+license = "MIT"
+publish = false
+
+# 獨立的工作區，不影響主專案的建置與鎖定檔。
+[workspace]
+
+[dependencies]
+ed25519-dalek = "2"
+folderhelm = { path = "../.." }
+# 與主專案同一個 commit，避免編入第二套 GPUI。
+gpui = { git = "https://github.com/zed-industries/zed", rev = "ac5af8b9e1ea3f7922fbabefe409c05b8766135c" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ac5af8b9e1ea3f7922fbabefe409c05b8766135c" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# public-utils 提供資訊檔的解讀，與 Update.exe 使用同一套規則。
+velopack = { version = "=1.2.161", features = ["public-utils"] }
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+getrandom = "0.3"

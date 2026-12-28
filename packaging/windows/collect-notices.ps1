@@ -22,6 +22,11 @@ $fence = '~~~~~~~~~~~~'
 
 # 可選擇的授權採用哪一種；AND 的每一項都列出。沒列在這裡的寫法會停止，必須由人決定。
 $elections = @{
+    'ISC' = 'ISC'; 'CDLA-Permissive-2.0' = 'CDLA-Permissive-2.0'
+    'Apache-2.0 OR ISC OR MIT' = 'MIT'
+    'Apache-2.0 AND ISC' = 'Apache-2.0','ISC'
+    'ISC AND (Apache-2.0 OR ISC)' = 'ISC'
+    'ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)' = 'ISC','Apache-2.0','MIT','BSD-3-Clause'
     'MIT' = 'MIT'; 'Apache-2.0' = 'Apache-2.0'; 'BSD-3-Clause' = 'BSD-3-Clause'; 'BSD-2-Clause' = 'BSD-2-Clause'
     'Unicode-3.0' = 'Unicode-3.0'; 'Zlib' = 'Zlib'; 'bzip2-1.0.6' = 'bzip2-1.0.6'
     'MIT OR Apache-2.0' = 'MIT'; 'Apache-2.0 OR MIT' = 'MIT'; 'Unlicense OR MIT' = 'MIT'
@@ -33,7 +38,9 @@ $elections = @{
 }
 # 用來確認採用的授權真的有全文，而不只是檔名。
 $evidence = @{
-    'MIT' = 'Permission is hereby granted, free of charge'
+    'ISC' = 'Permission to use, copy, modify, and(/or)? distribute'
+    'CDLA-Permissive-2.0' = 'Community Data License Agreement - Permissive - Version 2.0'
+    'MIT' = 'Permission\s+is\s+hereby\s+granted,\s+free\s+of\s+charge'
     'Apache-2.0' = 'TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION'
     'BSD-3-Clause' = 'Neither the name|may not be used to endorse|may be used to endorse'
     'BSD-2-Clause' = 'Redistributions in binary form must reproduce'
@@ -51,6 +58,7 @@ $github = 'https://raw.githubusercontent.com'
 $accesskit = "$github/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969"
 # 套件沒有附授權檔時，取自套件自己記載的上游 commit。雜湊以整理過換行與行尾空白的內容計算。
 $upstream = @{
+    'velopack' = @(, @("$github/velopack/velopack/92d6a1c91716729d449034df5c50307dcce39493/LICENSE", '5afe4ed80f71cda491d55916ae96a92423c7e65b58fe43db65db20218d163e66'))
     'accesskit' = @(@("$accesskit/LICENSE-MIT", '30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652'), @("$accesskit/AUTHORS", 'be69a20b1927f281a054e58f923eae008b9088ffc9bcdd31a29f00f27730b8fd'), @("$accesskit/LICENSE.chromium", '3dbd2c90050b652d63656481c3e5871c52261575292db77d4ea63419f187a55b'))
     'lyon' = @(, @("$github/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT", 'af6e2a74133b16af9b4e72c48ddb2d88269038d438f26b7207b3f2f6e240ec6a'))
     'profiling' = @(, @("$github/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT", 'c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333'))
@@ -66,9 +74,9 @@ $upstream = @{
 # - 沒有編譯：serde_json 的 src/lexical（rust-lexical，需要 float_roundtrip）、chrono 的 tz_info（tz-rs，只用於 Unix）。
 # - 公有領域、沒有附帶條件：fastrand 的 wyhash 常數、rand 的 xoshiro256++、heapless 的 spsc。
 # - 來源已在本檔列出，或只是參考概念、規格與公式。
-# - 授權無法確認的片段列在「發行前仍待裁決」。
+# - 授權無法確認的片段列在「散布範圍與來源註記」。
 # 雜湊涵蓋所有套件的版本、git commit 與啟用的功能；不符時重新檢視套件註明的借用來源，再更新這個值。
-$reviewed = 'f0f9f5a961fe8901f56b43e61702ace2df8a621cc3603312b1eaa763ae34f0da'
+$reviewed = '484d7e8835c9fe7a3b4f16a6b94af01dd16716bc1e23b122b44b46317c10d9a8'
 $derived = @(
     @('gpui、gpui_windows', '文字的 gamma 修正，改寫自 Microsoft Terminal（MIT）', "$github/microsoft/terminal/1283c0f5b99a2961673249fa77c6b986efb5086c/LICENSE", 'e3c3baf81bbb384bb0f46a0091df03d0cd5face8b6033217235d7483ae90a5d4'),
     @('http_client', '`AsyncBody` 參考 Isahc（MIT）', "$github/sagebind/isahc/5c533f1ef4d6bdf1fd291b5103c22110f41d0bf0/LICENSE", 'b132c8402835bbc8958da6260812578f534c9b87913884f1de024e5e7c2a8389'),
@@ -352,12 +360,12 @@ FolderHelm 自己的原始碼採用 MIT 授權，見 ``LICENSE``。本檔列出 
 
 This software is based in part on the work of the Independent JPEG Group.
 
-**狀態：已依來源彙整，尚未經過法律審核，也尚未核准發行。** 下列待裁決事項解決之前，不應對外散布執行檔。
+**本文件依來源彙整，尚未經過法律審核。** 專案擁有者決定保留以下八項來源及未決事項，於驗收通過後發行本版。此決定不改變第三方的授權條款。
 
-## 發行前仍待裁決
+## 散布範圍與來源註記
 
-1. **Microsoft C 執行階段**：安裝版把它靜態連結進執行檔。Windows SDK 隨附的授權條款對可散布程式碼的要求，包括讓散布者與使用者同意不低於該條款的保護、顯示自己的著作權聲明，以及為使用或散布所生的索賠負責。MIT 沒有這樣的使用者條款，是否另附使用條款或改變連結方式，須由擁有者決定。Visual Studio Build Tools 本身的授權條款與使用資格沒有在本機取得，也待確認。
-2. **授權無法確認的小段程式**：套件註明了來源，但找不到可附上的授權全文，或無法確認條款是否適用。是否接受、替換或停用，須由擁有者決定。
+1. **Windows 執行階段**：Windows 安裝版主程式以 +crt-static 靜態連結 Microsoft C 執行階段（MSVC、UCRT），適用 Microsoft 的相關授權條款，未另附 VC++ 可轉散發套件。安裝器和更新助手由 Velopack 提供，依附錄中 Velopack 的 MIT 授權列出。此處未判斷建置工具本身的授權資格。
+2. **授權無法確認的小段程式**：套件註明了來源，但找不到可附上的授權全文，或無法確認條款是否適用。下列八項保留原始來源、改寫與未決事項。FolderHelm 的 MIT 授權僅適用於本專案自有程式碼。
    - fastrand 的 128 位元乘法，改寫自 craigster0 的回答（CC BY-SA 4.0）：<https://stackoverflow.com/a/28904636>
    - resvg 的快速捨入，取自 RHER WOLF 的回答（CC BY-SA 4.0）：<https://stackoverflow.com/a/42386149>
    - image 的 RGBA 混合，參考 Paul d'Aoust 的回答（CC BY-SA 4.0）：<https://stackoverflow.com/a/11163848>
@@ -365,7 +373,6 @@ This software is based in part on the work of the Independent JPEG Group.
    - fastrand 的範圍取樣，改寫自 Daniel Lemire 的文章，頁面沒有載明程式碼授權：<https://lemire.me/blog/2016/06/30/fast-random-shuffling/>
    - image-webp 的 VP8 算術編碼器，直譯自 RFC 6386 第 7.3 節。該文件屬獨立提交，IETF 的 BSD 條款是否適用無法確認：<https://www.rfc-editor.org/rfc/rfc6386>
    - lyon_geom 的二次方程式求根，註明出自《Numerical Recipes》第 184 頁，書籍沒有開放授權。
-   - libm 的十六進位浮點格式，改寫自 Eric Seppanen 的 hexfloat2。該專案宣告 MIT，但沒有附全文與著作權聲明：<https://github.com/ericseppanen/hexfloat2>
    - kurbo 的二次曲線弧長，註明經原作者同意改寫，沒有附條款：<http://www.malczak.linuxpl.com/blog/quadratic-bezier-curve-length/>
 
 ## 範圍與方法
@@ -381,7 +388,7 @@ This software is based in part on the work of the Independent JPEG Group.
 - **``src/ui/text_input.rs``**：改寫自 GPUI 官方範例 ``crates/gpui/examples/input.rs``，沿用 Apache-2.0，全文 $apache。檔首註明來源與改動。鎖定的 zed 原始碼根目錄沒有 NOTICE 檔。來源 <https://github.com/zed-industries/zed/tree/$zedCommit>。
 - **GPUI 的著色器與 Windows 資訊清單**：編譯進執行檔，屬於 gpui 與 gpui_windows，沿用 Apache-2.0，全文 $apache。
 - **字型與圖片**：正式版沒有內嵌。GPUI 的 IBM Plex Sans 與 Lilex 字型只供它自己的測試使用。
-- **Microsoft C 執行階段**：見「發行前仍待裁決」。Windows 系統程式庫由作業系統提供，沒有隨附。
+- **Microsoft C 執行階段**：見「散布範圍與來源註記」。Windows 系統程式庫由作業系統提供，沒有隨附。
 
 ## 套件中改寫自其他專案的部分
 

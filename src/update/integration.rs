@@ -35,7 +35,7 @@ const MAX_RECORD_FILES: usize = 10;
 
 /// 自動更新的底層。所有方法都會阻塞，不可在 UI 執行緒呼叫。
 ///
-/// 正式執行檔只有 [`WindowsUpdates`]；測試則以無害的替身取代。
+/// 正式執行檔使用 [`super::pack::Updates`]；測試則以無害的替身取代。
 pub trait UpdateBackend: Send + Sync {
     /// 查詢上一次更新的狀態與目前的安裝方式。結果只會取得一次。
     fn startup(&self) -> Startup;
@@ -160,7 +160,7 @@ fn allows_cleanup(startup: &Startup) -> bool {
 }
 
 /// 不分大小寫比較路徑；寫法不同時，再比較系統整理後的路徑。
-fn is_same_place(running: &Path, home: &Path) -> bool {
+pub(super) fn is_same_place(running: &Path, home: &Path) -> bool {
     let same = |one: &OsStr, other: &OsStr| one.eq_ignore_ascii_case(other);
     let actual = |path: &Path| std::fs::canonicalize(path).ok();
     same(running.as_os_str(), home.as_os_str())
@@ -478,6 +478,9 @@ pub fn describe(report: &Report) -> (&'static str, String) {
         version(&report.from),
         version(&report.to)
     );
+    if matches!(report.outcome, Outcome::Unknown) {
+        text.push_str("\n請到「設定」重新檢查更新。若仍無法安裝，請到官方發行頁下載並執行 FolderHelm-win-Setup.exe。");
+    }
     for path in report.leftover.iter().take(MAX_RECORD_FILES) {
         text += &format!("\n暫存檔留待日後清理：{}", shown(path));
     }

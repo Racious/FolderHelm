@@ -7,6 +7,7 @@ mod http;
 pub mod install;
 pub mod installed;
 pub mod integration;
+pub mod pack;
 pub mod preferences;
 mod staging;
 pub mod state;
@@ -20,8 +21,10 @@ pub use http::GitHubReleases;
 
 /// 唯一會開啟的網頁。固定在程式內，不採用發行資料提供的網址。
 pub const RELEASE_PAGE: &str = "https://github.com/Racious/FolderHelm/releases/latest";
-/// 一次檢查從開始到有結果的上限。
-pub const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+/// API 仍限 12 秒。有新版本時，兩個附件連同轉址共用另一個期限。
+const API_TIMEOUT: Duration = Duration::from_secs(12);
+const FEED_TIMEOUT: Duration = Duration::from_secs(30);
+pub const CHECK_TIMEOUT: Duration = API_TIMEOUT.saturating_add(FEED_TIMEOUT);
 /// 顯示的更新說明上限，避免超長內容拖慢畫面。
 const MAX_NOTES_CHARS: usize = 20_000;
 

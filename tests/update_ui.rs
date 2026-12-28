@@ -1794,24 +1794,21 @@ fn confirming_again_reports_what_was_found(cx: &mut TestAppContext) {
     });
 }
 
-/// 正式的底層在這台電腦上只會判為免安裝版，而且因為更新尚未開放，在連線前就停止。
+/// 正式的底層在這台電腦上只會判為免安裝版，未安裝時必須在連線前停止。
 #[test]
-fn production_wiring_is_closed_by_default() {
+fn production_wiring_refuses_uninstalled_build() {
     let services = UpdateServices::production();
     assert_eq!(services.current, Version::current());
     assert_eq!(services.backend.startup(), known(Edition::Portable));
     assert_eq!(WindowsUpdates.startup(), known(Edition::Portable));
     let mut steps = 0;
-    let result = services
-        .backend
-        .download(V011, &Cancellation::default(), &mut |_| steps += 1);
-    let failure = result.err().expect("更新尚未開放卻取得套件");
-    assert!(
-        failure
-            .reason
-            .contains("更新尚未開放（視同沒有內建更新公鑰）"),
-        "{}",
-        failure.reason
-    );
+    let result =
+        services
+            .backend
+            .download(Version::new(0, 1, 2), &Cancellation::default(), &mut |_| {
+                steps += 1
+            });
+    let failure = result.err().expect("免安裝版不得取得套件");
+    assert!(failure.reason.contains("不是安裝版"), "{}", failure.reason);
     assert_eq!((failure.leftover, steps), (None, 0));
 }

@@ -217,8 +217,8 @@ impl Updater {
     /// 更新視窗中的操作說明。
     pub(super) fn guidance(&self) -> String {
         match &self.readiness {
-            Readiness::Known(Edition::Automatic) => "按「立即更新」後會下載並驗證，接著自動關閉 FolderHelm、安裝並重新開啟。關閉這個視窗不會停止更新。".into(),
-            Readiness::Known(Edition::Portable) => "目前使用免安裝版，不會自動安裝。請前往官方發行頁下載，關閉 FolderHelm 後自行取代舊檔。".into(),
+            Readiness::Known(Edition::Automatic) => "按「立即更新」後會下載並驗證，接著自動關閉 FolderHelm、安裝並重新開啟。請先關閉其他 FolderHelm 視窗。關閉這個視窗不會停止更新。".into(),
+            Readiness::Known(Edition::Portable) => "目前使用免安裝版，不會自動安裝。請前往官方發行頁下載 FolderHelm-win-Setup.exe，關閉 FolderHelm 後執行安裝。".into(),
             Readiness::Known(Edition::Untrusted) => "這個版本尚未開放自動更新。請前往官方發行頁下載，關閉 FolderHelm 後再自行安裝。".into(),
             Readiness::Known(Edition::Unverified(reason)) => {
                 format!("安裝狀態異常（{reason}），不能自動更新。請前往官方發行頁下載。")

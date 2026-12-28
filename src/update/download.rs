@@ -3,9 +3,9 @@
 //! 順序固定：公鑰與版本 → 安裝狀態 → 清單與簽章 → 套件。前一項不通過，就不會進行下一項。
 //! 錯誤訊息不包含網址，因為 GitHub 的附件網址帶有暫時的存取簽名。
 
-mod origin;
+pub(super) mod origin;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     fmt,
@@ -32,7 +32,7 @@ use super::{
     },
 };
 
-/// 正式更新的開關。關閉時不提供公鑰，下載、安裝交接與清理都會在開始前停止。
+/// 僅限舊 MSI 更新的開關。關閉時不提供公鑰，下載、安裝交接與清理都會在開始前停止。
 /// 完成隔離環境的實裝驗收之前不可改為 `true`，也不能由參數、環境變數或設定更改。
 const ENABLED: bool = false;
 
@@ -199,7 +199,41 @@ pub fn download(
     job.run(progress)
 }
 
-/// 不需要連線就能判斷的條件。
+/// 沿用固定的 GitHub 來源、HTTPS 轉址限制與取消機制讀取 Velopack 附件。
+#[cfg(not(feature = "acceptance"))]
+pub(super) fn attachment(
+    origin: &dyn Origin,
+    chosen: Version,
+    name: &str,
+    limit: u64,
+    cancellation: &Cancellation,
+    document_deadline: Option<Instant>,
+    mut notify: impl FnMut(u64),
+) -> Result<Vec<u8>, DownloadError> {
+    let job = Job {
+        origin,
+        trusted_key: None,
+        root: Path::new(""),
+        selection: Selection {
+            current: Version::current(),
+            chosen,
+        },
+        limits: LIMITS,
+        cancellation,
+    };
+    let mut bytes = Vec::new();
+    let deadline = document_deadline.unwrap_or_else(|| Instant::now() + LIMITS.package);
+    let received = job.receive(name, limit, deadline, &mut |chunk| {
+        bytes.extend_from_slice(chunk);
+        notify(bytes.len() as u64);
+        Ok(())
+    })?;
+    if received.more {
+        return Err(CheckError::TooLarge.into());
+    }
+    Ok(bytes)
+}
+
 fn check_before_connecting(
     trusted_key: Option<&[u8]>,
     selection: Selection,

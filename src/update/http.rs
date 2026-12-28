@@ -10,12 +10,12 @@ use windows::{
     core::{Error, HSTRING, PCWSTR, w},
 };
 
-use super::{CHECK_TIMEOUT, CheckError, ReleaseSource, Response};
+use super::{API_TIMEOUT, CheckError, ReleaseSource, Response};
 
 /// 發行資料含附件清單，一般不到 100 KB。
 const MAX_BODY: usize = 1024 * 1024;
 /// 各連線階段的上限。WinHTTP 的計時約以 4 秒為單位，只用來避免背景工作無限等待；
-/// 使用者看到的整體上限由呼叫端以 `CHECK_TIMEOUT` 控制。
+/// API 查詢上限以 `API_TIMEOUT` 控制。
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const API_HEADERS: &str =
     "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
@@ -35,7 +35,7 @@ impl ReleaseSource for GitHubReleases {
             secure: true,
             step_timeout: STEP_TIMEOUT,
         };
-        get(&target, CHECK_TIMEOUT)
+        get(&target, API_TIMEOUT)
     }
 }
 
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn fetch(port: u16, step_timeout: Duration) -> Result<Response, CheckError> {
-        fetch_within(port, step_timeout, CHECK_TIMEOUT)
+        fetch_within(port, step_timeout, API_TIMEOUT)
     }
 
     fn fetch_within(
@@ -378,7 +378,7 @@ mod tests {
             CheckError::Timeout
         );
         let elapsed = started.elapsed();
-        assert!(elapsed < CHECK_TIMEOUT, "等了 {elapsed:?}");
+        assert!(elapsed < API_TIMEOUT, "等了 {elapsed:?}");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();

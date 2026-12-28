@@ -19,7 +19,7 @@ import { Refused, sha256 } from './verify-update.mjs';
  * 傳輸公鑰：RSA-3072 的 SPKI DER，以標準 Base64 編碼。只用來加密，可以公開。空白表示尚未設定，不能發行。
  * 與更新清單的簽署金鑰無關，不可共用。設定與輪替見 README「傳輸金鑰」。
  */
-const PUBLIC_KEY = '';
+const PUBLIC_KEY = 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAsC4MlLY7xao4Udb9MCCTMGj/nkbxHSS4dpO2NQgGFvnDcERhBrFfyUGtzFGXilehFYaTWyz9o/GDJg+UhkYJS+RwAI+QZjllrXeu7PFk+QNZdFnUUiWNkZELr+nnJizX/ItkSjot5HN1bEIoh7eOi65njC6X9ZOATZlulHOu6Tt9kcPgeN/veMYmoDf/Fh9WqnpDtod3zVR2GFjxcYAr1bS/1o9wlxHKjujJmns9IJutWT6co5nfEBVQg/RhdZsZahBMKm0U589HJeKB6ecl0dQfBVBsIXcI1edI3a+YYUI/us6TW7yCFNpauN4OA3EsmF1zGca51O7ZxhT/1GrDtcrTnbftOmI9NoisYOSewgC1vBJNtMz3G/coRhZNiq7hPwqbPNR8qOCRoClt64JS6Gem354DEiebyU7YLps9FMXqzS7bKQkmIIYQeqc+Jvs0fearVXUHXOwDwWg9ZMh2GDSurA6NT07RQ0ZGUzHbIrZ4wrbj9guvSCYdG1fcTSNzAgMBAAE=';
 
 export const KEY_VARIABLE = 'FOLDERHELM_TRANSPORT_RSA_PKCS8_B64';
 const MAGIC = Buffer.from('FHPKG01\n', 'latin1');

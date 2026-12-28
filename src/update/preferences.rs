@@ -1,4 +1,4 @@
-//! 更新偏好：只記住使用者要略過的版本，存在每位使用者的 `LocalAppData\FolderHelm`。
+//! 更新偏好：只記住使用者要略過的版本，存在每位使用者的 `LocalAppData\FolderHelm.Settings`。
 
 use std::{
     ffi::OsString,
@@ -62,7 +62,8 @@ impl FilePreferences {
     /// 目前使用者的偏好。取不到系統位置時，讀寫都會回報錯誤。
     pub fn for_current_user() -> Self {
         Self {
-            folder: local_app_data().map(|root| root.join("FolderHelm")),
+            // 與 Velopack 的安裝根目錄分離，避免首次安裝與移除程式干擾偏好。
+            folder: local_app_data().map(|root| root.join("FolderHelm.Settings")),
         }
     }
 
