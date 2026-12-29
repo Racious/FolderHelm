@@ -1,2 +1,7 @@
 /target/
 /experiments/velopack/target/
+
+# AMAGI Core 派生物（受管副本/工作區，不進版控）
+.amagi/
+.codex/skills/
+.claude/skills/
