@@ -2,12 +2,12 @@
 
 use std::{
     ffi::{OsString, c_void},
-    fs::{self, File, OpenOptions},
-    io::Read,
+    fs::{File, OpenOptions},
+    io::{self, Read},
     mem,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::OpenOptionsExt,
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
@@ -21,21 +21,24 @@ use windows::Win32::{
         FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
         FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
         FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_OPENED, FILE_TYPE_DISK, FileBasicInfo,
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-        GetFinalPathNameByHandleW,
+        FileIdInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+        GetFinalPathNameByHandleW, WIN32_FIND_DATAW,
     },
 };
+use windows::core::HSTRING;
 
 use super::{Failure, MAX_FILE_BYTES, Version};
 use crate::{enumerate::CancelToken, paths};
 
-/// 出現任何一項就不讀取：資料夾、裝置、連結與其他重解析點，以及內容不在本機的檔案。
-const REFUSED: u32 = FILE_ATTRIBUTE_DIRECTORY.0
-    | FILE_ATTRIBUTE_DEVICE.0
+/// 路徑中的任何一層出現一項就停下：裝置、連結與其他重解析點，以及內容不在本機的項目。
+const REFUSED: u32 = FILE_ATTRIBUTE_DEVICE.0
     | FILE_ATTRIBUTE_REPARSE_POINT.0
     | FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+/// 要讀取的檔案本身另外不能是資料夾。
+const REFUSED_FILE: u32 = REFUSED | FILE_ATTRIBUTE_DIRECTORY.0;
 
 /// 由開啟中的檔案取得的事實，不受之後的改名或替換影響。
 pub(super) struct Facts {
@@ -64,13 +67,13 @@ pub(super) fn read<D: Disk>(
     cancel: &CancelToken,
 ) -> Result<Option<(Version, Vec<u8>)>, Failure> {
     let path = paths::exact(path).map_err(|_| Failure::NotLocalFile)?;
-    if disk.attributes(&path)? & REFUSED != 0 {
+    if disk.attributes(&path)? & REFUSED_FILE != 0 {
         return Err(Failure::NotLocalFile);
     }
     let mut file = disk.open(&path)?;
     // 檢查之後路徑可能已被換掉，因此以開啟中的檔案再確認一次。
     let facts = disk.facts(&file)?;
-    if facts.attributes & REFUSED != 0 || !facts.on_disk || !same_path(&facts.path, &path) {
+    if facts.attributes & REFUSED_FILE != 0 || !facts.on_disk || !same_path(&facts.path, &path) {
         return Err(Failure::NotLocalFile);
     }
     if known == Some(facts.version) {
@@ -108,16 +111,62 @@ fn same_path(a: &Path, b: &Path) -> bool {
     units(a) == units(b)
 }
 
+/// 由磁碟根目錄往下逐層檢查，回傳最後一層的屬性。
+///
+/// `look` 查詢一個項目的屬性。遇到不允許的項目或錯誤就結束，不再查詢更深的位置。
+pub(super) fn walk(
+    path: &Path,
+    is_local: impl FnOnce(&Path) -> bool,
+    mut look: impl FnMut(&Path) -> io::Result<u32>,
+) -> Result<u32, Failure> {
+    let mut last = None;
+    paths::check_local_with(
+        path,
+        |_| is_local(path),
+        |step| {
+            let attributes = look(step)?;
+            last = Some(attributes);
+            Ok(attributes & REFUSED != 0)
+        },
+    )
+    .map_err(|_| Failure::NotLocalFile)?;
+    // 磁碟根目錄不是檔案。
+    last.ok_or(Failure::NotLocalFile)
+}
+
+/// 由上層資料夾的清單取得一個項目的屬性，不開啟項目本身。
+///
+/// 「開啟時才下載」的屬性只有清單會回報，而開啟這種項目就可能觸發下載。
+pub(super) fn listed_attributes(path: &Path) -> io::Result<u32> {
+    // 這些字元不能用於名稱，但查詢清單時會比對到其他項目。
+    let wild = |byte: &u8| b"*?<>\"".contains(byte);
+    if (path.file_name()).is_none_or(|name| name.as_encoded_bytes().iter().any(wild)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let path = HSTRING::from(path.as_os_str());
+    let mut found = WIN32_FIND_DATAW::default();
+    // SAFETY: `path` 以 NUL 結尾，`found` 可寫入且型別與查詢種類相符；取得的控制代碼只關閉一次。
+    unsafe {
+        let search = FindFirstFileExW(
+            &path,
+            FindExInfoBasic,
+            (&raw mut found).cast(),
+            FindExSearchNameMatch,
+            None,
+            Default::default(),
+        )?;
+        let _ = FindClose(search);
+    }
+    Ok(found.dwFileAttributes)
+}
+
 pub(super) struct Local;
 
 impl Disk for Local {
     type File = File;
 
     fn attributes(&self, path: &Path) -> Result<u32, Failure> {
-        paths::check_local(path).map_err(|_| Failure::NotLocalFile)?;
-        fs::symlink_metadata(path)
-            .map(|metadata| metadata.file_attributes())
-            .map_err(|_| Failure::Unreadable)
+        walk(path, paths::is_local, listed_attributes)
     }
 
     fn open(&self, path: &Path) -> Result<File, Failure> {

@@ -87,7 +87,8 @@ target\release\folderhelm.exe --demo-100k --measure 2>&1 | Out-Host
 ## 瀏覽
 
 - **路徑列**：點選任一層即可前往，磁碟固定在最左側；路徑較長時以滾輪捲動。按鉛筆圖示、路徑列空白處或 Ctrl+L 可手動輸入。
-- **檢視**：詳細資料、清單、小圖示、中圖示、大圖示、特大圖示，可用上方按鈕、底部滑桿與加減按鈕，或 Ctrl+滾輪切換。切換時不重新讀取資料夾，排序、搜尋與選取維持不變。目前以內建圖示區分檔案種類，不顯示縮圖。
+- **檢視**：詳細資料、清單、小圖示、中圖示、大圖示、特大圖示，可用上方按鈕、底部滑桿與加減按鈕，或 Ctrl+滾輪切換。切換時不重新讀取資料夾，排序、搜尋與選取維持不變。檔案種類以內建圖示區分。
+- **縮圖**：中圖示以上的檢視會顯示本機 JPEG、PNG 與靜態 WebP 的縮圖，在背景讀取。可用上方的「縮圖」逐分頁開關。圖片超過 32 MiB、任一邊超過 16,384 像素、總像素超過 4,000 萬、解碼所需記憶體過大，或內容損壞、為動態圖片時，顯示一般圖示。標示為僅存於雲端的檔案不讀取，也顯示一般圖示。縮圖只保留在記憶體，按 F5 重新讀取。
 - **排序**：由右上方的選單選擇名稱、修改日期、類型或大小，旁邊的按鈕切換遞增與遞減。詳細資料也可點選欄位標題，再點一次則反向。資料夾沒有大小，依大小遞增時排在最前面。
 - **篩選與搜尋**：預設只篩選目前資料夾。勾選「含子資料夾」並輸入文字後，會搜尋目前資料夾及所有子資料夾的檔名，每筆結果下方顯示所在位置。不分大小寫，只比對檔名，不搜尋檔案內容。
 - **分頁**：新分頁從目前位置開始，以詳細資料顯示，之後各自保留檢視、路徑、歷史、排序、搜尋、選取與捲動位置。分頁較多時以滾輪捲動。關閉程式後不保留。
@@ -147,7 +148,13 @@ New-Item -ItemType Directory -Force target\probe | Out-Null; Set-Content target\
 
 ## 安裝套件
 
-在乾淨的 Windows x64 工作目錄以 Windows PowerShell 5.1 執行 `./packaging/windows/pack.ps1`。需要 .NET 8、Node.js 22 和上列建置環境。腳本核對 vpk 1.2.161 的雜湊，以 +crt-static 建置，並透過 Visual Studio 的 dumpbin 檢查主程式有無動態 CRT 相依，輸出至 `target/vp-release`，不執行安裝。以 `node --test packaging/windows/vp-release.test.mjs` 離線測試傳遞及簽章流程。
+在乾淨的 Windows x64 工作目錄以 Windows PowerShell 5.1 執行 `./packaging/windows/pack.ps1`。需要 .NET 8、Node.js 22 和上列建置環境。腳本先確認 `Cargo.toml` 與 `Cargo.lock` 的版號一致、圖示資源齊全，再核對 vpk 1.2.161 的雜湊，以 +crt-static 建置，並透過 Visual Studio 的 dumpbin 檢查主程式有無動態 CRT 相依，輸出至 `target/vp-release`，不執行安裝。以 `node --test packaging/windows/vp-release.test.mjs` 離線測試傳遞及簽章流程。
+
+程式圖示的原稿是 `assets/icon` 的 `folderhelm.svg`，24 像素以下使用簡化的 `small.svg`；`FolderHelm.ico` 含 16 至 256 像素共 17 種尺寸。`build.rs` 以 Windows SDK 的 `rc.exe` 編進執行檔，安裝程式使用同一個檔案。核對執行檔與視窗實際使用的圖示：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\test-icon.ps1 -Path target\release\folderhelm.exe -Window target\release\folderhelm.exe
+```
 
 ## 發行
 

@@ -8,6 +8,7 @@ pub mod settings;
 pub mod text_input;
 pub mod theme;
 pub mod update;
+mod window_icon;
 
 use gpui::{
     App, AppContext, Bounds, Entity, Pixels, Render, Size, TitlebarOptions, Window, WindowBounds,
@@ -52,7 +53,7 @@ pub fn open_window_with<V: 'static + Render>(
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<WindowHandle<V>> {
     let bounds = Bounds::centered(None, window_size, cx);
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(min_size),
@@ -63,8 +64,14 @@ pub fn open_window_with<V: 'static + Render>(
             }),
             ..Default::default()
         },
-        build,
-    )
+        |window, cx| {
+            let view = build(window, cx);
+            window_icon::follow_scale(&view, window, cx);
+            view
+        },
+    )?;
+    window_icon::apply();
+    Ok(opened)
 }
 
 /// 只有一般瀏覽提供更新；示範、量測與探測模式都不連線，也不查詢更新狀態。

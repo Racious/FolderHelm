@@ -128,23 +128,48 @@ async fn measure_thumbnails(
             let name = if enabled { "開" } else { "關" };
             println!("第 {round} 輪，縮圖{name}");
             let started = Instant::now();
+            let failed = cx.update(|cx| cx.global::<Thumbnails>().stats().failed);
+            let mut frames = profiler::FrameTimingCollector::new();
             let (mut listed, mut first, mut filled) = (None, None, None);
+            // 沒有工作也沒有縮圖的時間、當時的累計次數，以及之後要求重新繪製的時刻。
+            let mut quiet = None;
             while filled.is_none() {
                 anyhow::ensure!(started.elapsed() < TIMEOUT, "等候縮圖逾時");
                 cx.background_executor()
                     .timer(Duration::from_millis(1))
                     .await;
+                let draws = collect_draws(&mut frames);
                 let sorted = pane.read_with(cx, |pane, _| pane.timings().sorted.is_some());
                 let (drawn, idle) = thumbnail_state(window, cx)?;
+                let progress = cx.update(|cx| {
+                    let stats = cx.global::<Thumbnails>().stats();
+                    let done = stats.decoded + stats.reused + stats.failed + stats.discarded;
+                    (stats.hits, stats.misses, done)
+                });
                 let now = started.elapsed();
                 if sorted {
                     listed.get_or_insert(now);
                 }
-                if drawn > 0 {
+                // 關閉時畫面上可能還留著上一輪的縮圖。
+                if enabled && drawn > 0 {
                     first.get_or_insert(now);
                 }
-                if sorted && idle && (drawn > 0 || !enabled) {
+                if !sorted || !idle {
+                    quiet = None;
+                } else if drawn > 0 || !enabled {
                     filled = Some(now);
+                } else if let Some((since, seen, asked)) = quiet
+                    && seen == progress
+                {
+                    // 縮圖的需求在繪製時提出，讀完也要重新繪製才會出現，而且整個過程可能
+                    // 短於一次輪詢。再畫完整的一幀，仍沒有工作、沒有縮圖，累計次數也沒有
+                    // 變動，才是第一個畫面沒有可用的縮圖。
+                    if draws.iter().any(|frame| frame.draw_start >= asked) {
+                        filled = Some(since);
+                    }
+                } else {
+                    quiet = Some((now, progress, Instant::now()));
+                    pane.update(cx, |_, cx| cx.notify());
                 }
             }
             let ms = |time: Option<Duration>| {
@@ -158,6 +183,13 @@ async fn measure_thumbnails(
                 ms(first),
                 ms(filled)
             );
+            if enabled && first.is_none() {
+                let after = cx.update(|cx| cx.global::<Thumbnails>().stats().failed);
+                println!(
+                    "第一個畫面沒有可用的縮圖，讀取失敗 {} 張；以下仍照常捲動",
+                    after - failed
+                );
+            }
             for pass in ["冷", "熱"] {
                 let before = cx.update(|cx| cx.global::<Thumbnails>().stats());
                 measure_scroll(window, Pattern::Thumbnails, cx).await?;

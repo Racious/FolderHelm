@@ -53,7 +53,8 @@ struct Running {
     id: u64,
     place: Place,
     started: u64,
-    /// 若檔案沒有變動就沿用的縮圖，記錄它的讀取時間點。
+    /// 若檔案沒有變動就沿用的縮圖，記錄它的讀取時間點。每次讀取的時間點都不同，
+    /// 因此也用來確認快取中的仍是核對的那一份。
     reuses: Option<u64>,
     owners: Vec<u64>,
     cancel: CancelToken,
@@ -275,8 +276,12 @@ impl<T> Loader<T> {
         if newest {
             match outcome {
                 Ok(Finished::Unchanged) => {
-                    self.stats.reused += 1;
-                    if let Some(entry) = self.cache.get_mut(&job.place) {
+                    // 核對期間可能已換成另一次讀取的內容、失敗紀錄或被淘汰，不能替它擔保；
+                    // 需要的分頁重新繪製後會再提出。
+                    if let Some(entry) = self.cache.get_mut(&job.place)
+                        && Some(entry.read) == job.reuses
+                    {
+                        self.stats.reused += 1;
                         entry.checked = job.started;
                     }
                 }
