@@ -493,7 +493,6 @@ impl Pane {
         let mode = self.mode();
         let track = self.controls.slider_track.clone();
         let pane = cx.entity();
-        let dragging = self.controls.slider_dragging;
         let filled = slider_step() * mode.index() as f32;
         let bar = |width| {
             div()
@@ -536,11 +535,7 @@ impl Pane {
             .child(
                 canvas(
                     move |bounds, _, _| track.set(bounds),
-                    move |_, _, window, _| {
-                        if dragging {
-                            Self::follow_slider_drag(pane, window);
-                        }
-                    },
+                    move |_, _, window, _| Self::follow_slider_drag(pane, window),
                 )
                 .absolute()
                 .inset_0(),
@@ -569,7 +564,18 @@ impl Pane {
     }
 
     /// 拖曳中接收整個視窗的滑鼠事件，移到滑桿或視窗之外仍繼續。
+    ///
+    /// 每次繪製都要註冊，不能等拖曳開始：按下後的移動與放開，可能在下一次重繪之前就送達。
     fn follow_slider_drag(pane: Entity<Self>, window: &mut Window) {
+        // 重新按下代表前一次拖曳已經放開；按在滑桿上時，隨後由滑桿重新開始。
+        window.on_mouse_event({
+            let pane = pane.clone();
+            move |event: &MouseDownEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    pane.update(cx, |pane, cx| pane.end_slider_drag(cx));
+                }
+            }
+        });
         window.on_mouse_event({
             let pane = pane.clone();
             move |event: &MouseMoveEvent, phase, _, cx| {

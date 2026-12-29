@@ -17,8 +17,8 @@ use folderhelm::{
 };
 use gpui::{
     Bounds, Entity, Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext,
-    VisualTestContext, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta,
+    ScrollWheelEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 
 #[path = "support/open.rs"]
@@ -1523,4 +1523,201 @@ fn the_place_keeps_its_own_text_size(cx: &mut TestAppContext) {
         let extension = ui.part("extension", 0).unwrap().size.width;
         assert_eq!(extension, text_width(".中文", NAME_TEXT[mode.index()]));
     }
+}
+
+/// 滑鼠事件；左鍵是否按住由 `held` 決定。
+fn moved_to(position: Point<Pixels>, held: bool) -> PlatformInput {
+    PlatformInput::MouseMove(MouseMoveEvent {
+        position,
+        pressed_button: held.then_some(MouseButton::Left),
+        ..Default::default()
+    })
+}
+
+fn pressed_at(position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+fn released_at(position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::MouseUp(MouseUpEvent {
+        position,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+impl Ui<'_> {
+    /// 滑桿第 `index` 級的中心。
+    fn stop(&mut self, index: usize) -> Point<Pixels> {
+        let track = self.bounds("view-slider");
+        point(
+            track.left() + px(6. + 17.6 * index as f32),
+            track.center().y,
+        )
+    }
+
+    /// 依序送出事件，傳回每個事件之後的檢視。
+    ///
+    /// 測試平台在每次更新結束時就重繪，Windows 則可能先收到好幾個事件才重繪。
+    /// `redraw` 為假時全部在同一次更新中送出，重現後者。
+    fn send(&mut self, events: Vec<PlatformInput>, redraw: bool) -> Vec<usize> {
+        let pane = self.pane();
+        if redraw {
+            return events
+                .into_iter()
+                .flat_map(|event| self.send(vec![event], false))
+                .collect();
+        }
+        let modes = self.cx.update(|window, cx| {
+            events
+                .into_iter()
+                .map(|event| {
+                    window.dispatch_event(event, cx);
+                    pane.read(cx).mode().index()
+                })
+                .collect()
+        });
+        self.cx.run_until_parked();
+        modes
+    }
+
+    /// 由 `from` 按住，依序移到 `through` 各級再放開；放開前就要逐次生效。
+    fn check_drag(&mut self, from: usize, through: &[usize], redraw: bool) {
+        self.set_mode(ViewMode::ALL[from]);
+        let last = *through.last().unwrap();
+        let mut events = vec![pressed_at(self.stop(from))];
+        for &index in through {
+            events.push(moved_to(self.stop(index), true));
+        }
+        events.push(released_at(self.stop(last)));
+        // 放開後不再跟隨，不論有沒有按著左鍵。
+        for held in [true, false, true] {
+            events.push(moved_to(self.stop(5 - last), held));
+        }
+        let expected: Vec<usize> = std::iter::once(from)
+            .chain(through.iter().copied())
+            .chain([last; 4])
+            .collect();
+        assert_eq!(self.send(events, redraw), expected, "重繪 {redraw}");
+        self.assert_slider(ViewMode::ALL[last]);
+    }
+}
+
+/// 實機上，按下後的移動與放開可能在下一次重繪之前就送達。
+#[gpui::test]
+fn dragging_does_not_wait_for_the_next_frame(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("未重繪拖曳", 3, cx);
+    ui.check_drag(3, &[2, 1, 0], false);
+    ui.check_drag(0, &[1, 2, 3, 4, 5], false);
+    ui.check_drag(3, &[0], false);
+}
+
+/// 重繪之前就放開，之後的移動不能當成拖曳。
+#[gpui::test]
+fn releasing_before_the_next_frame_ends_the_drag(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("未重繪放開", 3, cx);
+    ui.set_mode(ViewMode::MediumIcons);
+    let (start, end) = (ui.stop(3), ui.stop(5));
+    ui.send(vec![pressed_at(start), released_at(start)], false);
+    assert_eq!(ui.send(vec![moved_to(end, true)], true), [3]);
+    ui.check_drag(3, &[2, 1, 0], true);
+}
+
+#[gpui::test]
+fn dragging_follows_every_step_across_frames(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("逐幀拖曳", 3, cx);
+    ui.check_drag(3, &[2, 1, 0], true);
+    ui.check_drag(0, &[1, 2, 3, 4, 5], true);
+    // 移動沒有跨級，畫面不必重繪，拖曳仍要持續。
+    ui.set_mode(ViewMode::MediumIcons);
+    let start = ui.stop(3);
+    let mut events = vec![pressed_at(start)];
+    events.extend((0..=53).map(|x| moved_to(start - point(px(x as f32), px(0.)), true)));
+    let modes = ui.send(events, true);
+    assert_eq!((modes[0], modes[54]), (3, 0));
+    assert!(modes.windows(2).all(|pair| pair[0] - pair[1] <= 1));
+    ui.send(vec![released_at(point(px(1.), px(1.)))], true);
+    ui.assert_slider(ViewMode::Details);
+}
+
+#[gpui::test]
+fn dragging_past_the_ends_and_outside_the_window(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("越界拖曳", 3, cx);
+    for redraw in [false, true] {
+        ui.set_mode(ViewMode::MediumIcons);
+        let track = ui.bounds("view-slider");
+        let left = point(track.left() - px(30.), px(300.));
+        let right = point(track.right() + px(30.), px(300.));
+        let outside = point(px(-400.), px(-400.));
+        let start = ui.stop(3);
+        let events = vec![
+            pressed_at(start),
+            moved_to(left, true),
+            moved_to(right, true),
+            moved_to(outside, true),
+            released_at(outside),
+            moved_to(right, true),
+        ];
+        assert_eq!(ui.send(events, redraw), [3, 0, 5, 0, 0, 0], "{redraw}");
+        // 在視窗外放開而收不到事件，回來時左鍵已放開。
+        let (start, end) = (ui.stop(0), ui.stop(4));
+        let events = vec![pressed_at(start), moved_to(end, false), moved_to(end, true)];
+        assert_eq!(ui.send(events, redraw), [0, 0, 0], "{redraw}");
+        ui.check_drag(3, &[2, 1, 0], redraw);
+    }
+}
+
+/// 實機失敗時的狀態：子資料夾搜尋有兩筆同名檔案，選取 A 的那一筆。
+#[gpui::test]
+fn dragging_keeps_search_results_and_the_selection(cx: &mut TestAppContext) {
+    let mut ui = open("搜尋拖曳", &["A\\check731.txt", "B\\check731.txt"], cx);
+    ui.click("scope");
+    ui.keys("ctrl-f");
+    ui.cx.simulate_input("731");
+    ui.cx.run_until_parked();
+    let chosen = |ui: &mut Ui| {
+        ui.read(|pane| {
+            let path = pane.selected_entry().map(|entry| entry.relative_path());
+            (pane.listing().row_count(), path)
+        })
+    };
+    let expected = (2, Some(PathBuf::from("A\\check731.txt")));
+    for (width, height) in [(1183., 791.), (779., 545.)] {
+        ui.resize(width, height);
+        ui.set_mode(ViewMode::MediumIcons);
+        ui.click("item-0");
+        assert_eq!(chosen(&mut ui), expected);
+        for redraw in [false, true] {
+            ui.check_drag(3, &[2, 1, 0], redraw);
+            assert_eq!(chosen(&mut ui), expected, "{width} {redraw}");
+            assert!(ui.list_is_focused());
+        }
+        ui.wheel(3., true);
+        ui.assert_slider(ViewMode::List);
+        assert_eq!(chosen(&mut ui), expected);
+    }
+}
+
+/// 拖曳中切換分頁：不影響另一個分頁，回來後另外按下也不會接續。
+#[gpui::test]
+fn dragging_stays_in_its_own_tab(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("分頁拖曳", 3, cx);
+    ui.keys("ctrl-t");
+    ui.set_mode(ViewMode::MediumIcons);
+    let (start, end) = (ui.stop(3), ui.stop(1));
+    ui.send(vec![pressed_at(start), moved_to(end, true)], true);
+    assert_eq!(ui.mode(), ViewMode::List);
+    ui.keys("ctrl-tab");
+    let events = vec![moved_to(start, true), released_at(start)];
+    assert_eq!(ui.send(events, true), [0, 0]);
+    ui.keys("ctrl-tab");
+    let blank = ui.list().bottom_right() - point(px(40.), px(20.));
+    let events = vec![pressed_at(blank), moved_to(start, true), released_at(start)];
+    assert_eq!(ui.send(events, true), [1, 1, 1]);
 }
