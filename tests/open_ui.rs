@@ -297,6 +297,51 @@ fn risky_files_open_only_after_consent(cx: &mut TestAppContext) {
     }
 }
 
+/// 替身不認為這些類型有風險，因此只靠固定清單詢問。
+#[gpui::test]
+fn every_script_type_waits_for_consent(cx: &mut TestAppContext) {
+    let extensions = [
+        "mjs", "cjs", "jsx", "jsxbin", "tsx", "cts", "coffee", "rbw", "plx", "cgi", "phar",
+        "phtml", "php3", "php4", "php5", "php7", "php8", "wlua", "luac", "tk", "tbc", "zsh",
+        "fish", "ksh", "csh", "tcsh", "nu", "btm", "ahk2", "ah2", "a3x", "r", "jl", "groovy",
+        "gvy", "gy", "gsh", "kts", "csx", "fsx", "fsscript", "kix", "rex", "rexx", "awk", "exs",
+    ];
+    let mut files: Vec<String> = extensions
+        .iter()
+        .enumerate()
+        .map(|(index, extension)| format!("s{index}.{extension}"))
+        .collect();
+    files.extend(["t.CjS", "照片.png.MJS", ".zsh"].map(String::from));
+    let ordinary = ["影片.ts", "影片.mts", "文字.txt", "圖片.png", "文件.pdf"];
+    let all: Vec<&str> = files.iter().map(String::as_str).chain(ordinary).collect();
+    let mut ui = open("腳本", &all, cx);
+    for file in &files {
+        ui.update(|pane, cx| select(pane, file, cx));
+        for cancel in ["escape", "enter"] {
+            ui.press("enter");
+            let [name, _, kind] = ui.question().expect(file);
+            assert_eq!(name, *file);
+            assert!(kind.starts_with("腳本（"), "{kind}");
+            assert!(ui.launched().is_empty(), "確認前 {file}");
+            ui.press(cancel);
+            assert!(ui.question().is_none(), "{file}");
+            assert!(ui.launched().is_empty(), "取消後 {file}");
+        }
+        ui.press("enter");
+        ui.press("tab");
+        assert!(ui.launched().is_empty(), "確認前 {file}");
+        ui.press("enter");
+        assert_eq!(ui.launched(), [file.as_str()]);
+        assert!(ui.question().is_none(), "{file}");
+    }
+    for file in ordinary {
+        ui.update(|pane, cx| select(pane, file, cx));
+        ui.press("enter");
+        assert!(ui.question().is_none(), "{file}");
+        assert_eq!(ui.launched(), [file]);
+    }
+}
+
 #[gpui::test]
 fn rapid_clicks_and_keys_never_count_as_consent(cx: &mut TestAppContext) {
     let mut ui = open("連點", &["a.exe"], cx);
@@ -412,6 +457,48 @@ fn unfinished_requests_are_dropped(cx: &mut TestAppContext) {
             });
         }
     }
+}
+
+/// 其他地方仍持有分頁時，關閉也要立刻取消，不能等到分頁釋放。
+#[gpui::test]
+fn closing_a_tab_cancels_requests_while_it_is_still_referenced(cx: &mut TestAppContext) {
+    let mut ui = open("持有", &["a.txt", "b.url"], cx);
+    // 檢查還沒有結果時，在同一個事件內關閉。
+    for file in ["a.txt", "b.url"] {
+        ui.keys("ctrl-t");
+        ui.update(|pane, cx| select(pane, file, cx));
+        let held = ui.pane();
+        ui.browser.update_in(ui.cx, |browser, window, cx| {
+            held.update(cx, |pane, cx| pane.open_selected(window, cx));
+            browser.close_tab(1, window, cx);
+        });
+        ui.cx.run_until_parked();
+        let (question, notice) = held.read_with(ui.cx, |pane, _| {
+            (pane.question(), pane.notice().map(ToString::to_string))
+        });
+        assert_eq!(question, None, "{file}");
+        assert_eq!(notice, None, "{file}");
+        assert!(ui.launched().is_empty(), "{file}");
+    }
+
+    // 詢問中關閉。
+    ui.keys("ctrl-t");
+    ui.update(|pane, cx| select(pane, "b.url", cx));
+    ui.press("enter");
+    let held = ui.pane();
+    assert!(held.read_with(ui.cx, |pane, _| pane.question()).is_some());
+    ui.keys("ctrl-w");
+    assert_ne!(ui.pane(), held);
+    assert_eq!(held.read_with(ui.cx, |pane, _| pane.question()), None);
+    assert!(ui.list_is_focused());
+    assert!(ui.launched().is_empty());
+
+    // 最後一頁不能關閉，詢問也因此保留。
+    ui.update(|pane, cx| select(pane, "b.url", cx));
+    ui.press("enter");
+    ui.keys("ctrl-w");
+    assert!(ui.question().is_some());
+    assert!(ui.launched().is_empty());
 }
 
 #[gpui::test]

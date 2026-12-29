@@ -76,7 +76,7 @@ $upstream = @{
 # - 來源已在本檔列出，或只是參考概念、規格與公式。
 # - 授權無法確認的片段列在「散布範圍與來源註記」。
 # 雜湊涵蓋所有套件的版本、git commit 與啟用的功能；不符時重新檢視套件註明的借用來源，再更新這個值。
-$reviewed = '484d7e8835c9fe7a3b4f16a6b94af01dd16716bc1e23b122b44b46317c10d9a8'
+$reviewed = '870a7e4cf1c2b89c1d5580220e04caca8f6e1ef8091887f23cc4ffba5aab9fe6'
 $derived = @(
     @('gpui、gpui_windows', '文字的 gamma 修正，改寫自 Microsoft Terminal（MIT）', "$github/microsoft/terminal/1283c0f5b99a2961673249fa77c6b986efb5086c/LICENSE", 'e3c3baf81bbb384bb0f46a0091df03d0cd5face8b6033217235d7483ae90a5d4'),
     @('http_client', '`AsyncBody` 參考 Isahc（MIT）', "$github/sagebind/isahc/5c533f1ef4d6bdf1fd291b5103c22110f41d0bf0/LICENSE", 'b132c8402835bbc8958da6260812578f534c9b87913884f1de024e5e7c2a8389'),

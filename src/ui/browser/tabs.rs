@@ -116,6 +116,8 @@ impl Browser {
         if self.tabs.len() == 1 || index >= self.tabs.len() {
             return;
         }
+        // 其他地方可能仍持有這個分頁，不能只靠它釋放時才取消開檔。
+        self.tabs[index].pane.update(cx, Pane::cancel_opening);
         self.tabs.remove(index);
         // 關閉目前的分頁後，由右側的分頁遞補。
         let active = if index < self.active {

@@ -99,10 +99,16 @@ pub enum Risk {
 const PROGRAMS: &[&str] = &[
     "exe", "com", "scr", "pif", "cpl", "msc", "hta", "jar", "chm", "hlp", "gadget", "xll", "wll",
 ];
+/// 直譯器能單獨執行的腳本或其編譯檔。不論系統的判斷或關聯到哪個程式，都先詢問。
+/// 同一後綴另有常見用途的不列入，例如 `ts`、`mts` 也是影片格式。
 const SCRIPTS: &[&str] = &[
-    "bat", "cmd", "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psm1", "psd1", "pssc", "psrc",
-    "cdxml", "js", "jse", "vb", "vbs", "vbe", "ws", "wsf", "wsh", "wsc", "sct", "py", "pyw", "pyc",
-    "pyo", "pyz", "pyzw", "pl", "rb", "php", "lua", "tcl", "sh", "bash", "ahk", "au3",
+    "bat", "cmd", "btm", "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psm1", "psd1", "pssc",
+    "psrc", "cdxml", "js", "jse", "mjs", "cjs", "jsx", "jsxbin", "tsx", "cts", "coffee", "vb",
+    "vbs", "vbe", "ws", "wsf", "wsh", "wsc", "sct", "py", "pyw", "pyc", "pyo", "pyz", "pyzw", "pl",
+    "plx", "cgi", "rb", "rbw", "php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar",
+    "lua", "wlua", "luac", "tcl", "tk", "tbc", "sh", "bash", "zsh", "fish", "ksh", "csh", "tcsh",
+    "nu", "ahk", "ahk2", "ah2", "au3", "a3x", "r", "jl", "groovy", "gvy", "gy", "gsh", "kts",
+    "csx", "fsx", "fsscript", "kix", "rex", "rexx", "awk", "exs",
 ];
 const INSTALLERS: &[&str] = &[
     "msi",
@@ -223,7 +229,7 @@ pub fn visible(text: &OsStr) -> String {
     result
 }
 
-/// 某一時刻的某個檔案。大小與時間用來察覺原地改寫。
+/// 某一時刻的某個檔案。大小與時間能察覺一般的原地改寫；兩者都沒有改變時無法察覺。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
     volume: u64,
@@ -233,7 +239,7 @@ struct Identity {
     written: u64,
 }
 
-/// 已通過檢查的檔案。只能開啟一次，開啟前會確認仍是同一個檔案。
+/// 已通過檢查的檔案。只能開啟一次，開啟前會再次比對識別碼、大小與時間。
 #[derive(Debug)]
 pub struct Target {
     path: PathBuf,

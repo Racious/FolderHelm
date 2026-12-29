@@ -295,6 +295,40 @@ fn risky_types_are_recognised_by_name() {
     assert_eq!(Risk::of("a.lnk".as_ref(), |_| false), Some(Risk::Shortcut));
 }
 
+/// 系統不認為有風險，仍須先詢問的腳本類型。
+const SCRIPTS: &[&str] = &[
+    "mjs", "cjs", "jsx", "jsxbin", "tsx", "cts", "coffee", "rbw", "plx", "cgi", "phar", "phtml",
+    "php3", "php4", "php5", "php7", "php8", "wlua", "luac", "tk", "tbc", "zsh", "fish", "ksh",
+    "csh", "tcsh", "nu", "btm", "ahk2", "ah2", "a3x", "r", "jl", "groovy", "gvy", "gy", "gsh",
+    "kts", "csx", "fsx", "fsscript", "kix", "rex", "rexx", "awk", "exs",
+];
+
+#[test]
+fn scripts_are_recognised_even_if_windows_calls_them_safe() {
+    let risk = |name: &str| Risk::of(name.as_ref(), |_| false);
+    for extension in SCRIPTS {
+        let upper = extension.to_uppercase();
+        let mixed = format!("{}{}", &upper[..1], &extension[1..]);
+        for name in [
+            format!("a.{extension}"),
+            format!("a.{upper}"),
+            format!("a.{mixed}"),
+            format!("照片.png.{extension}"),
+            format!(".{extension}"),
+        ] {
+            assert_eq!(risk(&name), Some(Risk::Script), "{name}");
+        }
+        // 只看最後一個副檔名。
+        assert_eq!(risk(&format!("a.{extension}.txt")), None);
+        assert_eq!(risk(extension), None);
+    }
+    assert_eq!(risk("a.CjS"), Some(Risk::Script));
+    // 後綴另有常見用途，或通常不單獨執行的，不一律詢問。
+    for name in ["a.ts", "a.mts", "a.m", "a.pm", "a.sql", "a.html", "a.svg"] {
+        assert_eq!(risk(name), None, "{name}");
+    }
+}
+
 #[test]
 fn names_are_shown_without_disguise() {
     for (name, expected) in [

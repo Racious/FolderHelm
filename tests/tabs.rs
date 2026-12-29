@@ -191,10 +191,9 @@ fn mouse_and_keyboard_open_switch_and_close(cx: &mut TestAppContext) {
     click("tab-1", cx);
     assert_eq!(tabs(&browser, cx), (3, 1));
     assert!(list_is_focused(&browser, cx));
-    // 第二項是資料夾，進入時不會開啟檔案。
-    // 之後新增的分頁同樣可以開啟；第二項是資料夾。
+    // 第二項是資料夾，按 Enter 是進入，不會交給系統開啟。
     keys("down down enter", cx);
-    assert!(opener.take().is_empty());
+    assert_eq!(rows(&browser, cx), ["深層"]);
     assert!(opener.take().is_empty());
     let kept = pane(&browser, cx);
     // 關閉前面的分頁，目前的分頁不變。
