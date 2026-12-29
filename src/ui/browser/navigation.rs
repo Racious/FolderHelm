@@ -3,8 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, Pixels, Role, ScrollStrategy, SharedString, Stateful,
-    Window, div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    Context, Entity, FocusHandle, Focusable, Pixels, Role, SharedString, Stateful, Window, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 
 use super::{Pane, Scope, Visit, glyph};
@@ -106,7 +106,7 @@ impl Pane {
             self.listing.set_filter(&text);
             self.filter_input
                 .update(cx, |input, cx| input.set_text(text, cx));
-            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+            self.scroll_to_top();
         }
         self.load(cx);
     }

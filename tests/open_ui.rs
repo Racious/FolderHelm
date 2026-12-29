@@ -125,7 +125,7 @@ impl Ui<'_> {
         let list = self.pane().read_with(self.cx, |pane, _| {
             pane.scroll_handle().0.borrow().base_handle.bounds()
         });
-        list.origin + point(px(80.), px(32. * row as f32 + 16.))
+        list.origin + point(px(80.), px(36. * row as f32 + 18.))
     }
 
     fn click_at(&mut self, position: Point<Pixels>, click_count: usize) {

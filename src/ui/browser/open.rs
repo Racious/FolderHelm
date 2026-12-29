@@ -68,6 +68,10 @@ impl Pane {
 
     fn ask(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
+        // 詢問出現前按下的滑鼠，不再操作底下的清單、捲軸與滑桿。
+        self.pressed = None;
+        self.scrollbar_grab = None;
+        self.end_slider_drag(cx);
         self.next_question += 1;
         self.opening = Opening::Asking(Question {
             id: self.next_question,
@@ -124,6 +128,8 @@ impl Pane {
 
     /// 放棄尚未交給系統的請求，包含等候確認的詢問。已經交出的無法收回。
     pub(super) fn cancel_opening(&mut self, cx: &mut Context<Self>) {
+        // 離開、重排或取消詢問之後，要重新點兩下才算雙擊。
+        self.pressed = None;
         match std::mem::take(&mut self.opening) {
             Opening::Idle => return,
             Opening::Working { cancel, .. } => {

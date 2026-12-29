@@ -9,7 +9,8 @@ use gpui::{
 
 use super::{
     CloseTab, FocusFilter, FocusNext, FocusPath, FocusPrevious, GoBack, GoForward, GoUp, NewTab,
-    NextTab, OpenSettings, Pane, PreviousTab, Reload, glyph, tool_button,
+    NextTab, OpenSettings, Pane, PreviousTab, Reload, folder_icon, glyph, icons, tool_button,
+    window_is_compact,
 };
 use crate::{
     cli::Location,
@@ -25,8 +26,19 @@ use crate::{
 /// 分頁與間距合計的寬度。固定寬度，才能在繪製前算出捲動位置。
 const TAB_STRIDE: Pixels = px(172.);
 const TAB_GAP: Pixels = px(4.);
-/// 分頁列左右留白，加上新增與設定按鈕。
-const STRIP_RESERVED: Pixels = px(88.);
+/// 分頁列左右留白，加上新增與設定按鈕，以及各部分的間距。
+const STRIP_RESERVED: Pixels = px(107.);
+
+/// 羅盤與名稱的寬度，讓分頁大致對齊左側導覽的右緣。視窗較窄時只留羅盤。
+fn brand_width(window: &Window) -> Pixels {
+    if window_is_compact(window) {
+        px(25.)
+    } else if window.viewport_size().width <= px(1050.) {
+        px(145.)
+    } else {
+        px(181.)
+    }
+}
 
 struct Tab {
     id: u64,
@@ -155,7 +167,7 @@ impl Browser {
 
     /// 捲動到看得見第 `index` 個分頁的位置。
     fn reveal_tab(&self, index: usize, window: &Window) {
-        let width = window.viewport_size().width - STRIP_RESERVED;
+        let width = window.viewport_size().width - STRIP_RESERVED - brand_width(window);
         let left = TAB_STRIDE * index as f32;
         let right = left + TAB_STRIDE - TAB_GAP;
         let current = -self.strip.offset().x;
@@ -192,10 +204,11 @@ impl Browser {
                     .flex_shrink_0()
                     .items_center()
                     .w(TAB_STRIDE - TAB_GAP)
-                    .h(px(30.))
+                    .h(px(41.))
+                    .gap(px(8.))
                     .pl(px(10.))
                     .pr(px(4.))
-                    .rounded_t(px(6.))
+                    .rounded_t(px(9.))
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .cursor_pointer()
@@ -209,6 +222,14 @@ impl Browser {
                         }
                     })
                     .focus_visible(|style| style.border_color(theme::accent()))
+                    .child(folder_icon(
+                        gpui::transparent_black(),
+                        if active {
+                            theme::accent()
+                        } else {
+                            theme::file_line()
+                        },
+                    ))
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .when(closable, |tab| {
                         tab.child(
@@ -242,8 +263,28 @@ impl Browser {
             .flex()
             .flex_shrink_0()
             .items_end()
-            .h(px(38.))
-            .px(px(8.))
+            .gap(px(5.))
+            .h(px(48.))
+            .px(px(14.))
+            .child(
+                div()
+                    .debug_selector(|| "brand".into())
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(9.))
+                    .w(brand_width(window))
+                    .h(px(41.))
+                    .child(icons::compass())
+                    .when(!window_is_compact(window), |brand| {
+                        brand.child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("FolderHelm"),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("tabs")
@@ -260,6 +301,7 @@ impl Browser {
                 tool_button("new-tab", icon::ADD, "新增分頁", true)
                     .debug_selector(|| "new-tab".into())
                     .flex_shrink_0()
+                    .mb(px(4.))
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx))),
             )
             .child(div().flex_1())
@@ -268,6 +310,7 @@ impl Browser {
                     tool_button("settings", icon::SETTINGS, "設定", true)
                         .debug_selector(|| "open-settings".into())
                         .flex_shrink_0()
+                        .mb(px(4.))
                         .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 )
             })

@@ -274,7 +274,8 @@ fn scroll_position_is_kept_per_tab(cx: &mut TestAppContext) {
     keys("ctrl-t", cx);
     assert_eq!(offset(&browser, cx), px(0.));
     keys("ctrl-tab", cx);
-    assert_eq!(offset(&browser, cx), bottom);
+    // 十萬列高達數百萬像素，單精度浮點數在此的誤差約 0.25。
+    assert!((offset(&browser, cx) - bottom).abs() < px(1.));
     keys("ctrl-tab", cx);
     assert_eq!(offset(&browser, cx), px(0.));
 }

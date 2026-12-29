@@ -11,7 +11,7 @@ use crate::listing::Status;
 const LOAD_SAMPLES: usize = 20;
 const SCROLL_FRAMES: usize = 400;
 /// 滾輪一格約三列。
-const WHEEL_STEP: Pixels = px(96.);
+const WHEEL_STEP: Pixels = px(108.);
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn start(window: WindowHandle<Browser>, cx: &mut App) {

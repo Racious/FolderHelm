@@ -1,9 +1,6 @@
 //! 名稱篩選，以及切換成搜尋子資料夾。
 
-use gpui::{
-    Context, Entity, Focusable, Pixels, Role, ScrollStrategy, SharedString, Toggled, Window, div,
-    prelude::*, px,
-};
+use gpui::{Context, Entity, Focusable, Role, SharedString, Toggled, Window, div, prelude::*, px};
 
 use super::{Pane, glyph, is_narrow};
 use crate::{
@@ -51,15 +48,6 @@ impl Pane {
         self.scope == Scope::Subfolders
             && !self.listing.filter().is_empty()
             && matches!(self.location, Location::Folder(_))
-    }
-
-    /// 搜尋結果多一行顯示所在位置。
-    pub(super) fn row_height(&self) -> Pixels {
-        if self.searching() {
-            theme::RESULT_HEIGHT
-        } else {
-            theme::ROW_HEIGHT
-        }
     }
 
     pub(super) fn on_filter_event(
@@ -114,7 +102,7 @@ impl Pane {
 
     /// 只在目前資料夾篩選時重排即可；開始、改變或離開搜尋都要重新讀取。
     fn refresh_results(&mut self, was_searching: bool, cx: &mut Context<Self>) {
-        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.scroll_to_top();
         if was_searching || self.searching() {
             self.restore_selection = self.wanted_selection();
             self.load(cx);
@@ -135,21 +123,36 @@ impl Pane {
         } else {
             (Toggled::False, icon::UNCHECKED)
         };
-        div()
+        let focused = self.filter_input.focus_handle(cx).is_focused(window);
+        let field = div()
             .flex()
-            .flex_shrink_0()
             .items_center()
-            .gap(px(6.))
+            .w(if is_narrow(window) {
+                px(196.)
+            } else {
+                (window.viewport_size().width * 0.2).min(px(320.))
+            })
+            .h(px(34.))
+            .pl(px(9.))
+            .pr(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if focused {
+                theme::accent()
+            } else {
+                theme::field()
+            })
+            .bg(theme::field())
             .child(glyph(icon::SEARCH, theme::label()))
             .child(
+                // 裁掉輸入框自己的框線，與左側的圖示合為一個欄位。
                 div()
                     .id("filter")
-                    .w(if is_narrow(window) {
-                        px(150.)
-                    } else {
-                        px(210.)
-                    })
-                    .child(self.filter_input.clone()),
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.))
+                    .overflow_hidden()
+                    .child(div().m(px(-1.)).child(self.filter_input.clone())),
             )
             // 沒有文字時仍保留位置，輸入時版面不會移動。
             .child(div().w(px(24.)).flex_shrink_0().when(has_text, |slot| {
@@ -175,7 +178,13 @@ impl Pane {
                             window.focus(&this.filter_input.focus_handle(cx), cx);
                         })),
                 )
-            }))
+            }));
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .child(field)
             .child(
                 div()
                     .id("scope")

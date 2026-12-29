@@ -361,7 +361,7 @@ fn mouse_selects_and_double_click_enters(cx: &mut TestAppContext) {
         browser.scroll_handle().0.borrow().base_handle.bounds()
     });
     let first_row = list.origin + point(px(80.), px(16.));
-    let second_row = list.origin + point(px(80.), px(48.));
+    let second_row = list.origin + point(px(80.), px(54.));
     cx.simulate_click(second_row, Modifiers::default());
     assert_eq!(selected(&browser, cx).as_deref(), Some("a.txt"));
 
