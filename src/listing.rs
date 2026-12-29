@@ -23,6 +23,15 @@ impl SortOrder {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
 #[derive(Debug)]
 pub enum Update {
     Batch(Vec<Entry>),
@@ -44,6 +53,7 @@ pub struct ViewRequest {
     entries: Arc<Vec<Entry>>,
     filter: String,
     order: SortOrder,
+    column: SortColumn,
 }
 
 pub struct ViewResult {
@@ -58,7 +68,14 @@ impl ViewRequest {
             .filter(|&index| matches(&self.entries[index as usize], &self.filter))
             .collect();
         rows.sort_unstable_by(|&a, &b| {
-            compare_entries(&self.entries[a as usize], &self.entries[b as usize])
+            let (a, b) = (&self.entries[a as usize], &self.entries[b as usize]);
+            match self.column {
+                SortColumn::Name => std::cmp::Ordering::Equal,
+                SortColumn::Type => a.type_key().cmp(&b.type_key()),
+                SortColumn::Modified => a.modified.cmp(&b.modified),
+                SortColumn::Size => a.size.cmp(&b.size),
+            }
+            .then_with(|| compare_entries(a, b))
         });
         if self.order == SortOrder::Descending {
             rows.reverse();
@@ -84,6 +101,7 @@ pub struct Listing {
     rows: Vec<u32>,
     filter: String,
     order: SortOrder,
+    column: SortColumn,
     status: Status,
 }
 
@@ -130,6 +148,19 @@ impl Listing {
         self.filter = filter.to_lowercase();
     }
 
+    pub fn column(&self) -> SortColumn {
+        self.column
+    }
+
+    pub fn sort_by(&mut self, column: SortColumn) {
+        if self.column == column {
+            self.toggle_order()
+        } else {
+            self.column = column;
+            self.order = SortOrder::Ascending;
+        }
+    }
+
     pub fn toggle_order(&mut self) {
         self.order = self.order.toggled();
     }
@@ -142,6 +173,7 @@ impl Listing {
             entries: self.entries.clone(),
             filter: self.filter.clone(),
             order: self.order,
+            column: self.column,
         }
     }
 

@@ -8,6 +8,23 @@ Set-Location -LiteralPath $repo
 $platform='x86_64-pc-windows-msvc'
 $mode=if($Acceptance){'acceptance'}else{'release'}
 $id=if($Acceptance){'FolderHelm.VelopackV1'}else{'FolderHelm'}
+# 版號取自目前的 manifest。兩檔都必須恰好有一筆自身套件，而且版號相同；在建立任何檔案之前核對。
+$marker='(?m)^name = "folderhelm"\nversion = "(\d+\.\d+\.\d+)"$'
+$manifests=[ordered]@{}
+$current=$null
+foreach($file in 'Cargo.toml','Cargo.lock'){
+    $text=[IO.File]::ReadAllText("$repo\$file").Replace("`r`n","`n")
+    $found=[regex]::Matches($text,$marker)
+    if($found.Count -ne 1){throw "version marker $file"}
+    $value=$found[0].Groups[1].Value
+    if($current -and $value -cne $current){throw "version mismatch: Cargo.toml $current, $file $value"}
+    $current=$value
+    $manifests[$file]=$text
+}
+$icon="$repo\assets\icon\FolderHelm.ico"
+foreach($file in "$repo\build.rs","$repo\assets\icon\FolderHelm.rc",$icon){
+    if(!(Test-Path -LiteralPath $file -PathType Leaf)){throw "missing build resource $file"}
+}
 $root=Join-Path $repo "target\vp-$mode"
 if (Test-Path -LiteralPath $root) {throw "請使用全新的建置目錄，已存在 $root"}
 $null=New-Item -ItemType Directory -Path $root
@@ -26,22 +43,17 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::ExtractToDirectory($archive,"$root\tools")
 $tool="$root\tools\tools\net8.0\any\vpk.dll"
 $utf8=New-Object Text.UTF8Encoding $false
-$match=[regex]::Match([IO.File]::ReadAllText("$repo\Cargo.toml"),'(?m)^version = "(\d+\.\d+\.\d+)"\r?$')
-if(!$match.Success){throw 'Missing Cargo version'}
-$versions=@($match.Groups[1].Value)
+$versions=@($current)
 if($Acceptance){$versions=@('0.1.0','0.1.1')}
 foreach($v in $versions){
     $source=$repo
     $flags=@()
     if($Acceptance){
         $source=(New-Item -ItemType Directory -Path "$root\source-$v").FullName
-        Copy-Item -LiteralPath "$repo\src","$repo\tests" -Recurse -Destination $source
-        Copy-Item -LiteralPath "$repo\LICENSE","$repo\THIRD-PARTY-NOTICES.md" -Destination $source
+        Copy-Item -LiteralPath "$repo\src","$repo\tests","$repo\assets" -Recurse -Destination $source
+        Copy-Item -LiteralPath "$repo\build.rs","$repo\LICENSE","$repo\THIRD-PARTY-NOTICES.md" -Destination $source
         foreach($file in 'Cargo.toml','Cargo.lock'){
-            $inputText=[IO.File]::ReadAllText("$repo\$file").Replace("`r`n","`n")
-            $pattern='(?m)^name = "folderhelm"\nversion = "0\.1\.1"$'
-            if([regex]::Matches($inputText,$pattern).Count -ne 1){throw "version marker $file"}
-            [IO.File]::WriteAllText("$source\$file",($inputText -replace $pattern,("name = `"folderhelm`"`nversion = `"$v`"")),$utf8)
+            [IO.File]::WriteAllText("$source\$file",($manifests[$file] -replace $marker,("name = `"folderhelm`"`nversion = `"$v`"")),$utf8)
         }
         $flags=@('--features','acceptance')
     }
@@ -59,7 +71,7 @@ foreach($v in $versions){
         [IO.File]::WriteAllText($notes,"預覽測試 $v",$utf8)
     }
     $out="$root\$v"
-    dotnet $tool pack --legacyConsole --skip-updates --packId $id --packVersion $v --packDir $app --mainExe folderhelm.exe --channel win --runtime win-x64 --outputDir $out --releaseNotes $notes --packTitle FolderHelm --packAuthors FolderHelm --delta None --noPortable
+    dotnet $tool pack --legacyConsole --skip-updates --packId $id --packVersion $v --packDir $app --mainExe folderhelm.exe --icon $icon --channel win --runtime win-x64 --outputDir $out --releaseNotes $notes --packTitle FolderHelm --packAuthors FolderHelm --delta None --noPortable
     if($LASTEXITCODE){throw "vpk $v"}
     $pkg="$out\$id-$v-full.nupkg"
     $setup="$out\$id-win-Setup.exe"
@@ -68,10 +80,12 @@ foreach($v in $versions){
     if($feed.Assets.Count -ne 1 -or $a.PackageId -cne $id -or $a.Version -cne $v -or $a.Type -cne 'Full' -or $a.FileName -cne "$id-$v-full.nupkg" -or $a.Size -ne (Get-Item $pkg).Length -or $a.SHA256 -ne (Get-FileHash $pkg).Hash -or !$a.NotesMarkdown){throw 'feed mismatch'}
     $z=[IO.Compression.ZipFile]::OpenRead($pkg)
     try{
-        $expected=@('[Content_Types].xml','_rels/.rels',"$id.nuspec",'lib/app/FolderHelm_ExecutionStub.exe','lib/app/Squirrel.exe','lib/app/folderhelm.exe','lib/app/sq.version')
+        $expected=@('[Content_Types].xml','_rels/.rels',"$id.nuspec",'setup.ico','lib/app/FolderHelm_ExecutionStub.exe','lib/app/Squirrel.exe','lib/app/folderhelm.exe','lib/app/sq.version')
         if(Compare-Object -ReferenceObject $expected -DifferenceObject @($z.Entries.FullName) -CaseSensitive){throw "entries: $($z.Entries.FullName)"}
-        $payload=$z.GetEntry('lib/app/folderhelm.exe').Open()
-        try{if((Get-FileHash -InputStream $payload).Hash -ne (Get-FileHash "$app\folderhelm.exe").Hash){throw 'payload mismatch'}}finally{$payload.Dispose()}
+        foreach($pair in @('lib/app/folderhelm.exe',"$app\folderhelm.exe"),@('setup.ico',$icon)){
+            $payload=$z.GetEntry($pair[0]).Open()
+            try{if((Get-FileHash -InputStream $payload).Hash -ne (Get-FileHash -LiteralPath $pair[1]).Hash){throw "payload mismatch $($pair[0])"}}finally{$payload.Dispose()}
+        }
         foreach($entry in "$id.nuspec",'lib/app/sq.version'){
             $reader=New-Object IO.StreamReader ($z.GetEntry($entry).Open())
             try{$meta=([xml]$reader.ReadToEnd()).package.metadata}finally{$reader.Dispose()}

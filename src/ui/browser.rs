@@ -1,33 +1,52 @@
-//! 經典單窗格檔案瀏覽畫面。
+//! 一個分頁的瀏覽畫面：位置、歷史、清單、選取與捲動。視窗本身見 `tabs`。
 
-use std::{
-    ffi::OsString,
-    ops::Range,
-    path::{Component, Path, PathBuf},
-    time::Instant,
-};
+mod confirm;
+mod grid;
+mod icons;
+mod navigation;
+mod open;
+mod search;
+mod tabs;
+mod thumbnails;
+mod view;
+mod view_controls;
+
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollStrategy,
-    SharedString, Stateful, Task, UniformListScrollHandle, Window, actions, canvas, div, fill,
-    point, prelude::*, px, size, uniform_list,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Role, ScrollHandle,
+    SharedString, Stateful, Task, Toggled, UniformListScrollHandle, Window, actions, canvas, div,
+    fill, point, prelude::*, px, size, uniform_list,
 };
 
+pub use grid::split_name;
+pub use icons::FileIcon;
+pub use search::Scope;
+pub use tabs::Browser;
+pub use thumbnails::{DrawnThumbnail, TextureUse, Thumbnails};
+pub use view::{Layout, ViewMode, moved};
+
+use confirm::ConfirmFocus;
+use grid::GridState;
+use open::Opening;
+use thumbnails::PaneThumbnails;
+use view_controls::{ViewControls, column_label};
+
 use super::{
-    settings,
-    text_input::{TextInput, TextInputEvent},
+    text_input::TextInput,
     theme::{self, icon},
-    update::Updater,
 };
 use crate::{
     cli::Location,
     demo,
     entry::Entry,
     enumerate::{CancelToken, enumerate_folder, send_batches},
-    listing::{Listing, SortOrder, Status, Update},
-    paths::{self, Place, Places},
+    listing::{Listing, SortColumn, SortOrder, Status, Update},
+    open::Opener,
+    paths::{Place, Places},
+    search::search_folder,
 };
 
 actions!(
@@ -35,11 +54,12 @@ actions!(
     [
         SelectPrevious,
         SelectNext,
+        SelectLeft,
+        SelectRight,
         SelectPageUp,
         SelectPageDown,
         SelectFirst,
         SelectLast,
-        OpenSelected,
         GoBack,
         GoForward,
         GoUp,
@@ -49,11 +69,14 @@ actions!(
         FocusNext,
         FocusPrevious,
         OpenSettings,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
     ]
 );
 
 const LIST_CONTEXT: &str = "FileList";
-const SCROLLBAR_WIDTH: Pixels = px(12.);
 const MIN_THUMB: Pixels = px(32.);
 
 pub fn bind_keys(cx: &mut App) {
@@ -62,11 +85,12 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("down", SelectNext, list),
+        KeyBinding::new("left", SelectLeft, list),
+        KeyBinding::new("right", SelectRight, list),
         KeyBinding::new("pageup", SelectPageUp, list),
         KeyBinding::new("pagedown", SelectPageDown, list),
         KeyBinding::new("home", SelectFirst, list),
         KeyBinding::new("end", SelectLast, list),
-        KeyBinding::new("enter", OpenSelected, list),
         KeyBinding::new("backspace", GoBack, list),
         KeyBinding::new("alt-left", GoBack, browser),
         KeyBinding::new("alt-right", GoForward, browser),
@@ -76,8 +100,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-d", FocusPath, browser),
         KeyBinding::new("ctrl-f", FocusFilter, browser),
         KeyBinding::new("ctrl-,", OpenSettings, browser),
+        KeyBinding::new("ctrl-t", NewTab, browser),
+        KeyBinding::new("ctrl-w", CloseTab, browser),
+        KeyBinding::new("ctrl-tab", NextTab, browser),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, browser),
         KeyBinding::new("tab", FocusNext, browser),
         KeyBinding::new("shift-tab", FocusPrevious, browser),
+        confirm::key_binding(),
     ]);
 }
 
@@ -103,14 +132,17 @@ impl LoadTimings {
     }
 }
 
-/// 歷史紀錄中的一站，連同離開時選取的名稱。
+/// 歷史紀錄中的一站，連同離開時的選取與搜尋。
 #[derive(Clone, Debug)]
 struct Visit {
     location: Location,
-    selected: Option<OsString>,
+    /// 相對於 `location` 的路徑；搜尋結果可能位於子資料夾。
+    selected: Option<PathBuf>,
+    /// 離開時正在搜尋子資料夾的文字，返回後重新搜尋。只篩選目前資料夾時不保留。
+    search: Option<SharedString>,
 }
 
-pub struct Browser {
+pub struct Pane {
     location: Location,
     back: Vec<Visit>,
     forward: Vec<Visit>,
@@ -118,11 +150,24 @@ pub struct Browser {
     /// 選取項目在 `listing` 中的索引，排序後仍指向同一筆。
     /// 必定符合目前的篩選；只由 `load`、`set_selected` 與 `drop_hidden_selection` 寫入。
     selected: Option<u32>,
-    restore_selection: Option<OsString>,
+    restore_selection: Option<PathBuf>,
     notice: Option<SharedString>,
-    places: Places,
+    places: Entity<Places>,
     path_input: Entity<TextInput>,
+    /// 正在編輯路徑；否則顯示可點選的各層資料夾。
+    editing_path: bool,
+    /// 依序對應路徑的每一層。
+    crumb_focus: Vec<FocusHandle>,
+    crumb_scroll: ScrollHandle,
     filter_input: Entity<TextInput>,
+    scope: Scope,
+    /// 只屬於這個分頁，在分頁內前往其他位置時保留。
+    mode: ViewMode,
+    grid: GridState,
+    /// 與檢視相同，只屬於這個分頁，並在分頁內保留。
+    thumbnails: PaneThumbnails,
+    /// 上一次單擊的項目，第二下落在同一項才算雙擊。畫面內容或排列改變時清除。
+    pressed: Option<u32>,
     list_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     /// 拖曳捲軸時，滑鼠與滑塊頂端的距離。
@@ -132,31 +177,48 @@ pub struct Browser {
     sort_task: Task<()>,
     timings: LoadTimings,
     max_rows_built: usize,
-    /// 沒有更新功能的模式為 `None`，此時不顯示設定入口。
-    updater: Option<Entity<Updater>>,
+    /// 沒有開檔功能的模式為 `None`。
+    opener: Option<Arc<dyn Opener>>,
+    opening: Opening,
+    next_question: u64,
+    confirm_focus: ConfirmFocus,
+    controls: ViewControls,
 }
 
-impl Drop for Browser {
+impl Drop for Pane {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Opening::Working { cancel, .. } = &self.opening {
+            cancel.cancel();
+        }
     }
 }
 
-impl Browser {
-    pub fn new(location: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl Pane {
+    fn new(
+        location: Location,
+        places: Entity<Places>,
+        opener: Option<Arc<dyn Opener>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scope = Scope::default();
         let path_input = cx.new(|cx| TextInput::new("路徑", "輸入資料夾路徑", cx));
-        let filter_input = cx.new(|cx| TextInput::new("篩選目前資料夾", "篩選目前資料夾", cx));
+        let filter_input = cx.new(|cx| TextInput::new(scope.label(), scope.label(), cx));
         cx.subscribe_in(&path_input, window, Self::on_path_event)
             .detach();
         cx.subscribe_in(&filter_input, window, Self::on_filter_event)
             .detach();
-        cx.spawn(async move |this, cx| {
-            let places = cx.background_spawn(async { paths::load_places() }).await;
-            this.update(cx, |this, cx| {
-                this.places = places;
-                cx.notify();
-            })
-            .ok();
+        // 視窗變窄後，仍要看得見目前這一層。
+        cx.observe_window_bounds(window, |this, _, _| this.show_current_level())
+            .detach();
+        let path_focus = path_input.focus_handle(cx);
+        cx.on_blur(&path_focus, window, |_, window, cx| {
+            // 只是切換到其他視窗時，保留輸入到一半的路徑。
+            if window.is_window_active() {
+                // 這時仍在繪製，通知不會觸發重繪，因此等繪製結束。
+                cx.defer_in(window, |this, _, cx| this.stop_editing_path(cx));
+            }
         })
         .detach();
 
@@ -170,9 +232,17 @@ impl Browser {
             selected: None,
             restore_selection: None,
             notice: None,
-            places: Places::default(),
+            places,
             path_input,
+            editing_path: false,
+            crumb_focus: Vec::new(),
+            crumb_scroll: ScrollHandle::new(),
             filter_input,
+            scope,
+            mode: ViewMode::default(),
+            grid: GridState::default(),
+            thumbnails: PaneThumbnails::default(),
+            pressed: None,
             list_focus,
             scroll: UniformListScrollHandle::new(),
             scrollbar_grab: None,
@@ -181,21 +251,17 @@ impl Browser {
             sort_task: Task::ready(()),
             timings: LoadTimings::start(),
             max_rows_built: 0,
-            updater: None,
+            opener,
+            opening: Opening::Idle,
+            next_question: 0,
+            confirm_focus: ConfirmFocus::new(cx),
+            controls: ViewControls::new(cx),
         };
+        let weak = cx.weak_entity();
+        cx.on_release(move |_, cx| Thumbnails::release(weak, cx))
+            .detach();
         this.load(cx);
         this
-    }
-
-    pub fn set_updater(&mut self, updater: Entity<Updater>, cx: &mut Context<Self>) {
-        self.updater = Some(updater);
-        cx.notify();
-    }
-
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(updater) = &self.updater {
-            settings::open(updater, cx);
-        }
     }
 
     pub fn listing(&self) -> &Listing {
@@ -223,6 +289,22 @@ impl Browser {
         self.selected.and_then(|index| self.listing.entry(index))
     }
 
+    /// 選取項目的完整路徑，由原始名稱組成；搜尋結果包含所在的子資料夾。
+    ///
+    /// 交給系統開啟之前須經過 [`Target::prepare`](crate::open::Target::prepare)，
+    /// 否則名稱結尾的句點或空白會被去掉，開啟另一個項目。
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        match &self.location {
+            Location::Folder(path) => Some(path.join(self.selected_entry()?.relative_path())),
+            Location::Demo => None,
+        }
+    }
+
+    /// 狀態列右側的訊息。
+    pub fn notice(&self) -> Option<&SharedString> {
+        self.notice.as_ref()
+    }
+
     pub fn filter_input(&self) -> &Entity<TextInput> {
         &self.filter_input
     }
@@ -231,98 +313,44 @@ impl Browser {
         &self.path_input
     }
 
-    // ---- 導覽 ----
-
-    pub fn navigate(&mut self, location: Location, cx: &mut Context<Self>) {
-        if location != self.location {
-            self.back.push(self.current_visit());
-            self.forward.clear();
-        }
-        self.show(location, None, cx);
+    pub fn mode(&self) -> ViewMode {
+        self.mode
     }
 
-    pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if let Some(visit) = self.back.pop() {
-            self.forward.push(self.current_visit());
-            self.show(visit.location, visit.selected, cx);
+    /// 只改變排列方式，不重新讀取，也不影響排序、搜尋與選取。等候開檔確認時不切換。
+    pub fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if mode != self.mode && !matches!(self.opening, Opening::Asking(_)) {
+            self.pressed = None;
+            self.mode = mode;
+            cx.notify();
         }
     }
 
-    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if let Some(visit) = self.forward.pop() {
-            self.back.push(self.current_visit());
-            self.show(visit.location, visit.selected, cx);
-        }
-    }
-
-    pub fn go_up(&mut self, cx: &mut Context<Self>) {
-        let Some(parent) = self.parent() else {
-            return;
-        };
-        let child = match &self.location {
-            Location::Folder(path) => path.file_name().map(ToOwned::to_owned),
-            Location::Demo => None,
-        };
-        self.navigate(Location::Folder(parent), cx);
-        self.restore_selection = child;
-    }
-
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let visit = self.current_visit();
-        self.show(visit.location, visit.selected, cx);
-    }
-
-    fn parent(&self) -> Option<PathBuf> {
-        match &self.location {
-            Location::Folder(path) => path.parent().map(Path::to_path_buf),
-            Location::Demo => None,
-        }
-    }
-
-    fn current_visit(&self) -> Visit {
-        Visit {
-            location: self.location.clone(),
-            // 載入中尚未還原的選取也要保留，連續重新整理才不會遺失。
-            selected: self
-                .selected_entry()
-                .map(|entry| entry.file_name.clone())
-                .or_else(|| self.restore_selection.clone()),
-        }
-    }
-
-    fn show(&mut self, location: Location, selected: Option<OsString>, cx: &mut Context<Self>) {
-        let same_place = location == self.location;
-        self.location = location;
-        self.restore_selection = selected;
-        if !same_place {
-            self.filter_input
-                .update(cx, |input, cx| input.set_text("", cx));
-            self.listing.set_filter("");
-            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-        }
-        self.load(cx);
-    }
+    // ---- 載入 ----
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.cancel_opening(cx);
         self.cancel.cancel();
         self.cancel = CancelToken::default();
         self.selected = None;
+        self.forget_anchor();
         self.notice = None;
         self.timings = LoadTimings::start();
         self.sort_task = Task::ready(());
-        let label = self.location_label();
-        self.path_input
-            .update(cx, |input, cx| input.set_text(label, cx));
+        self.renew_thumbnails(cx);
+        self.reset_path(cx);
 
         let generation = self.listing.begin();
         let cancel = self.cancel.clone();
         let location = self.location.clone();
+        let query = self.searching().then(|| self.listing.filter().to_owned());
         let (sender, mut receiver) = mpsc::unbounded();
         cx.background_spawn(async move {
             let sink = |batch| sender.unbounded_send(Update::Batch(batch)).is_ok();
-            let outcome = match &location {
-                Location::Folder(path) => enumerate_folder(path, &cancel, sink),
-                Location::Demo => Ok(send_batches(demo::entries(), &cancel, sink)),
+            let outcome = match (&location, query) {
+                (Location::Folder(path), Some(query)) => search_folder(path, &query, &cancel, sink),
+                (Location::Folder(path), None) => enumerate_folder(path, &cancel, sink),
+                (Location::Demo, _) => Ok(send_batches(demo::entries(), &cancel, sink)),
             };
             let last = match outcome {
                 Ok(Some(summary)) => Update::Finished(summary),
@@ -383,14 +411,18 @@ impl Browser {
     }
 
     fn after_sort(&mut self) {
+        self.pressed = None;
+        self.forget_anchor();
         if !matches!(self.listing.status(), Status::Ready(_)) {
             return;
         }
-        if let Some(name) = self.restore_selection.take() {
+        if let Some(path) = self.restore_selection.take() {
+            let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
             let row = (0..self.listing.row_count()).find(|&row| {
-                self.listing
-                    .entry_at(row)
-                    .is_some_and(|entry| entry.file_name == name)
+                self.listing.entry_at(row).is_some_and(|entry| {
+                    path.file_name() == Some(&entry.file_name)
+                        && entry.relative_parent.as_deref() == parent
+                })
             });
             if let Some(row) = row {
                 self.select_row(row);
@@ -398,94 +430,14 @@ impl Browser {
             }
         }
         if let Some(row) = self.selected_row() {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            self.reveal(row);
         }
     }
 
-    fn location_label(&self) -> String {
-        match &self.location {
-            Location::Folder(path) => path.to_string_lossy().into_owned(),
-            Location::Demo => "示範資料（記憶體，100,000 筆）".into(),
-        }
-    }
-
-    // ---- 輸入事件 ----
-
-    fn on_path_event(
-        &mut self,
-        input: &Entity<TextInput>,
-        event: &TextInputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            TextInputEvent::Changed => {}
-            TextInputEvent::Submitted => {
-                let text = input.read(cx).text().clone();
-                if text.as_ref() != self.location_label() {
-                    match self.resolve_input(&text) {
-                        Ok(path) => self.navigate(Location::Folder(path), cx),
-                        Err(error) => {
-                            self.notice = Some(format!("路徑無效：{error}").into());
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                window.focus(&self.list_focus, cx);
-            }
-            TextInputEvent::Cancelled => {
-                let label = self.location_label();
-                input.update(cx, |input, cx| input.set_text(label, cx));
-                window.focus(&self.list_focus, cx);
-            }
-        }
-    }
-
-    /// 相對路徑以目前資料夾為起點。
-    fn resolve_input(&self, text: &str) -> std::io::Result<PathBuf> {
-        let is_relative = matches!(
-            Path::new(text.trim().trim_matches('"')).components().next(),
-            Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
-        );
-        match &self.location {
-            Location::Folder(current) if is_relative => {
-                paths::parse_input(current.join(text.trim().trim_matches('"')).as_os_str())
-            }
-            _ => paths::parse_input(text.as_ref()),
-        }
-    }
-
-    fn on_filter_event(
-        &mut self,
-        input: &Entity<TextInput>,
-        event: &TextInputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            TextInputEvent::Changed => {
-                let text = input.read(cx).text().clone();
-                self.apply_filter(&text, cx);
-            }
-            TextInputEvent::Submitted => window.focus(&self.list_focus, cx),
-            TextInputEvent::Cancelled => {
-                input.update(cx, |input, cx| input.set_text("", cx));
-                self.apply_filter("", cx);
-                window.focus(&self.list_focus, cx);
-            }
-        }
-    }
-
-    fn apply_filter(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.listing.set_filter(text);
-        self.drop_hidden_selection();
-        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-        self.sort(cx);
-    }
-
-    pub fn toggle_sort(&mut self, cx: &mut Context<Self>) {
-        self.listing.toggle_order();
+    /// 換欄時由升冪開始，同一欄則反向。
+    pub fn sort_by(&mut self, column: SortColumn, cx: &mut Context<Self>) {
+        self.cancel_opening(cx);
+        self.listing.sort_by(column);
         self.sort(cx);
         cx.notify();
     }
@@ -504,6 +456,7 @@ impl Browser {
         self.selected = index.filter(|&index| self.listing.is_visible(index));
         self.restore_selection = None;
         self.notice = None;
+        self.pressed = None;
     }
 
     /// 篩選改變時，立即放棄被隱藏的選取與待還原項目，之後清除篩選也不恢復。
@@ -511,25 +464,12 @@ impl Browser {
         let listing = &self.listing;
         self.selected = self.selected.filter(|&index| listing.is_visible(index));
         self.restore_selection
-            .take_if(|name| !listing.accepts(name));
+            .take_if(|path| !path.file_name().is_some_and(|name| listing.accepts(name)));
     }
 
-    fn select_row(&mut self, row: usize) {
+    pub fn select_row(&mut self, row: usize) {
         self.set_selected(self.listing.entry_index_at(row));
-        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-    }
-
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(last) = self.listing.row_count().checked_sub(1) else {
-            return;
-        };
-        let row = match self.selected_row() {
-            Some(row) => row.saturating_add_signed(delta).min(last),
-            None if delta < 0 => last,
-            None => 0,
-        };
-        self.select_row(row);
-        cx.notify();
+        self.reveal(row);
     }
 
     /// 選取指定列，超出範圍時選取最後一列。
@@ -540,26 +480,30 @@ impl Browser {
         }
     }
 
-    fn page_rows(&self) -> isize {
-        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
-        ((height / theme::ROW_HEIGHT) as isize - 1).max(1)
-    }
-
-    fn open_selected(&mut self, cx: &mut Context<Self>) {
+    /// 進入選取的資料夾，或要求開啟選取的檔案。
+    pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.selected_entry() else {
             return;
         };
-        let notice = match (&self.location, entry.is_folder()) {
-            (Location::Folder(path), true) => {
-                let target = path.join(&entry.file_name);
-                self.navigate(Location::Folder(target), cx);
-                return;
+        match (self.selected_path(), entry.is_folder()) {
+            (Some(target), true) => self.navigate(Location::Folder(target), cx),
+            (Some(target), false) => self.open_file(target, window, cx),
+            (None, _) => {
+                self.notice = Some("示範資料只存在於記憶體，無法開啟".into());
+                cx.notify();
             }
-            (Location::Demo, true) => "示範資料夾只存在於記憶體，無法進入",
-            (_, false) => "這一版只供瀏覽，不會開啟檔案",
-        };
-        self.notice = Some(notice.into());
-        cx.notify();
+        }
+    }
+
+    /// 按住不放時只算一次，否則會連續開啟同一個檔案。按鍵設定無法分辨，因此在這裡處理。
+    fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.key == "enter" && !keystroke.modifiers.modified() {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.open_selected(window, cx);
+            }
+        }
     }
 
     fn on_row_click(
@@ -570,9 +514,13 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.list_focus, cx);
+        // 兩下之間清單可能重排、重新載入或換了排列，兩下都落在同一筆才算開啟。
+        let repeated = self.pressed == Some(index) && self.selected == Some(index);
         self.set_selected(Some(index));
-        if event.click_count() == 2 {
-            self.open_selected(cx);
+        match event.click_count() {
+            1 => self.pressed = Some(index),
+            2 if repeated => self.open_selected(window, cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -590,7 +538,7 @@ impl Browser {
         let height = (track.size.height * visible_ratio).max(MIN_THUMB);
         let progress = (-state.base_handle.offset().y / max).clamp(0., 1.);
         let top = track.top() + (track.size.height - height) * progress;
-        let origin = point(track.right() - SCROLLBAR_WIDTH + px(3.), top);
+        let origin = point(track.right() - theme::SCROLLBAR_WIDTH + px(3.), top);
         Some((track, Bounds::new(origin, size(px(6.), height))))
     }
 
@@ -639,7 +587,7 @@ impl Browser {
 
     // ---- 繪製 ----
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let up = self.parent().is_some();
         div()
             .flex()
@@ -671,54 +619,32 @@ impl Browser {
                 tool_button("reload", icon::REFRESH, "重新整理", true)
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
-            .child(
-                div()
-                    .id("path")
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.path_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .w(px(260.))
-                    .child(glyph(icon::SEARCH, theme::label()))
-                    .child(
-                        div()
-                            .id("filter")
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.filter_input.clone()),
-                    ),
-            )
-            .when(self.updater.is_some(), |bar| {
-                bar.child(
-                    tool_button("settings", icon::SETTINGS, "設定", true)
-                        .debug_selector(|| "open-settings".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
-                )
-            })
+            .child(self.render_path(window, cx))
+            .child(self.render_search(window, cx))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let places = self.places.read(cx).clone();
         div()
             .id("sidebar")
+            .debug_selector(|| "sidebar".into())
             .role(Role::Navigation)
             .aria_label("位置")
-            .w(px(214.))
+            .w(sidebar_width(window))
             .flex_shrink_0()
             .px(px(8.))
-            .py(px(6.))
+            .py(px(8.))
             .flex()
             .flex_col()
             .gap(px(1.))
+            .bg(theme::page())
+            .border_r_1()
+            .border_color(theme::line())
             .overflow_y_scroll()
             .child(sidebar_heading("常用位置"))
-            .children(self.render_places("folder", &self.places.folders, cx))
+            .children(self.render_places("folder", &places.folders, cx))
             .child(sidebar_heading("本機"))
-            .children(self.render_places("drive", &self.places.drives, cx))
+            .children(self.render_places("drive", &places.drives, cx))
     }
 
     fn render_places(
@@ -745,7 +671,7 @@ impl Browser {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(10.))
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(10.))
                     .rounded(px(6.))
                     .border_1()
@@ -768,7 +694,7 @@ impl Browser {
                         if group == "drive" {
                             glyph(icon::DRIVE, line)
                         } else {
-                            folder_icon(theme::surface(), line)
+                            glyph(place_symbol(&place.label), line)
                         }
                     })
                     .child(div().min_w_0().truncate().child(place.label.clone()))
@@ -780,125 +706,73 @@ impl Browser {
             .collect()
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (arrow, spoken) = match self.listing.order() {
-            SortOrder::Ascending => ("↑", "名稱，目前遞增"),
-            SortOrder::Descending => ("↓", "名稱，目前遞減"),
-        };
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let [date, kind, size] = column_widths(window);
+        let cell = |width| div().flex().flex_shrink_0().w(width);
         div()
             .flex()
             .items_center()
             .h(px(34.))
-            .px(px(12.))
-            .pr(px(12.) + SCROLLBAR_WIDTH)
+            .flex_shrink_0()
+            .pl(px(22.))
+            .pr(px(22.) + theme::SCROLLBAR_WIDTH)
             .text_size(px(12.))
             .text_color(theme::label())
             .border_b_1()
             .border_color(theme::line())
             .child(
-                div().flex_1().min_w_0().flex().child(
-                    div()
-                        .id("sort-name")
-                        .role(Role::Button)
-                        .aria_label(spoken)
-                        .aria_description("切換名稱排序方向")
-                        .focusable()
-                        .tab_stop(true)
-                        .px(px(4.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
-                        .focus_visible(|style| style.bg(theme::selected()))
-                        .child(format!("名稱 {arrow}"))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(cx))),
-                ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.render_column(SortColumn::Name, cx)),
             )
-            .child(div().w(theme::DATE_WIDTH).child("修改日期"))
-            .child(div().w(theme::TYPE_WIDTH).child("類型"))
-            .child(div().w(theme::SIZE_WIDTH).text_right().child("大小"))
+            .child(cell(date).child(self.render_column(SortColumn::Modified, cx)))
+            .child(cell(kind).child(self.render_column(SortColumn::Type, cx)))
+            .child(
+                cell(size)
+                    .justify_end()
+                    .child(self.render_column(SortColumn::Size, cx)),
+            )
     }
 
-    fn render_rows(
-        &mut self,
-        range: Range<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<Stateful<gpui::Div>> {
-        self.max_rows_built = self.max_rows_built.max(range.len());
-        let focused = self.list_focus.is_focused(window);
-        let accessible = window.is_a11y_active();
-        let count = self.listing.row_count();
-        range
-            .filter_map(|row| Some((row, self.listing.entry_index_at(row)?)))
-            .filter_map(|(row, index)| {
-                let entry = self.listing.entry(index)?;
-                let selected = self.selected == Some(index);
-                let (kind, size, modified) = (
-                    entry.type_label(),
-                    entry.size_label(),
-                    entry.modified_label(),
-                );
-                let spoken = accessible.then(|| {
-                    let mut text = format!("{}，{kind}", entry.name);
-                    for detail in [&size, &modified] {
-                        if !detail.is_empty() {
-                            text.push('，');
-                            text.push_str(detail);
-                        }
-                    }
-                    text
-                });
-                let cell = || div().flex_shrink_0().truncate().text_color(theme::muted());
-                Some(
-                    div()
-                        .id(("row", index as usize))
-                        .role(Role::ListBoxOption)
-                        .when_some(spoken, |row, text| row.aria_label(text))
-                        .aria_selected(selected)
-                        .aria_position_in_set(row + 1)
-                        .aria_size_of_set(count)
-                        .when(selected, |row| row.aria_active_descendant())
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .h(theme::ROW_HEIGHT)
-                        .pl(px(11.))
-                        .pr(px(11.) + SCROLLBAR_WIDTH)
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(if selected && focused {
-                            theme::accent()
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .map(|row| {
-                            if selected {
-                                row.bg(theme::selected())
-                            } else {
-                                row.hover(|style| style.bg(theme::hover()))
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(10.))
-                                .when(entry.hidden, |cell| cell.opacity(0.6))
-                                .child(entry_icon(entry.is_folder()))
-                                .child(div().min_w_0().truncate().child(entry.name.clone())),
-                        )
-                        .child(cell().w(theme::DATE_WIDTH).child(modified))
-                        .child(cell().w(theme::TYPE_WIDTH).child(kind))
-                        .child(cell().w(theme::SIZE_WIDTH).text_right().child(size))
-                        .on_click(cx.listener(move |this, event, window, cx| {
-                            this.on_row_click(index, event, window, cx)
-                        })),
-                )
+    fn render_column(&self, column: SortColumn, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = match column {
+            SortColumn::Name => "sort-name",
+            SortColumn::Modified => "sort-modified",
+            SortColumn::Type => "sort-type",
+            SortColumn::Size => "sort-size",
+        };
+        let label = column_label(column);
+        let active = self.listing.column() == column;
+        let (arrow, spoken) = match self.listing.order() {
+            _ if !active => ("", ""),
+            SortOrder::Ascending => (" ↑", "，目前遞增"),
+            SortOrder::Descending => (" ↓", "，目前遞減"),
+        };
+        div()
+            .id(id)
+            .debug_selector(|| id.into())
+            .role(Role::Button)
+            .aria_label(format!("{label}{spoken}"))
+            .aria_description("依此欄排序；再按一次反向")
+            .focusable()
+            .tab_stop(true)
+            // 讓欄名與下方內容對齊。
+            .mx(px(-4.))
+            .px(px(4.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .focus_visible(|style| style.bg(theme::selected()))
+            .when(active, |header| {
+                header
+                    .text_color(theme::accent())
+                    .font_weight(FontWeight::SEMIBOLD)
             })
-            .collect()
+            .child(format!("{label}{arrow}"))
+            .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx)))
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -909,29 +783,37 @@ impl Browser {
             .aria_label("檔案清單")
             .key_context(LIST_CONTEXT)
             .track_focus(&self.list_focus)
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
-            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
-                this.move_selection(-this.page_rows(), cx)
-            }))
-            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
-                this.move_selection(this.page_rows(), cx)
-            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_rows(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_rows(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.move_selection(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectPageUp, _, cx| this.move_rows(-this.page_rows(), cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPageDown, _, cx| this.move_rows(this.page_rows(), cx)),
+            )
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.jump_to(0, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.jump_to(usize::MAX, cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
+            .on_key_down(cx.listener(Self::on_list_key))
+            .on_click(cx.listener(Self::on_blank_click))
             .relative()
             .flex_1()
             .min_h_0()
             .child(
                 uniform_list(
                     "rows",
-                    self.listing.row_count(),
+                    self.drawn_layout()
+                        .map_or(0, |layout| layout.row_count(self.listing.row_count())),
                     cx.processor(Self::render_rows),
                 )
                 .track_scroll(&self.scroll)
-                .size_full(),
+                .size_full()
+                .pt(self.mode.top_padding())
+                .pl(self.mode.padding())
+                .pr(self.mode.padding() + theme::SCROLLBAR_WIDTH),
             )
+            .child(self.track_thumbnails(cx))
             .child(
                 div()
                     .id("scrollbar")
@@ -939,7 +821,7 @@ impl Browser {
                     .top_0()
                     .right_0()
                     .h_full()
-                    .w(SCROLLBAR_WIDTH)
+                    .w(theme::SCROLLBAR_WIDTH)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_scrollbar_down))
                     .child(
                         canvas(
@@ -974,10 +856,16 @@ impl Browser {
             return None;
         }
         Some(match self.listing.status() {
+            Status::Loading if self.searching() => "搜尋子資料夾中…".into(),
             Status::Loading => "載入中…".into(),
             Status::Failed(error) => {
                 format!("{error}。可按「上一頁」返回，或修改上方路徑。").into()
             }
+            Status::Ready(_) if self.searching() => format!(
+                "這裡與子資料夾都沒有名稱包含「{}」的項目",
+                self.listing.filter()
+            )
+            .into(),
             Status::Ready(_) if self.listing.total() > 0 => {
                 format!("沒有名稱包含「{}」的項目", self.listing.filter()).into()
             }
@@ -988,7 +876,10 @@ impl Browser {
     /// 底部計數；篩選時同時顯示總數。
     pub fn count_label(&self) -> String {
         let (rows, total) = (self.listing.row_count(), self.listing.total());
-        let count = if self.listing.filter().is_empty() {
+        let searching = self.searching();
+        let count = if searching {
+            format!("找到 {} 個項目", group_digits(rows))
+        } else if self.listing.filter().is_empty() {
             format!("{} 個項目", group_digits(total))
         } else {
             format!(
@@ -998,12 +889,14 @@ impl Browser {
             )
         };
         match self.listing.status() {
+            Status::Loading if searching => format!("{count}，搜尋中…"),
             Status::Loading => format!("{count}，載入中…"),
             Status::Failed(_) => "無法讀取".into(),
             Status::Ready(summary) => {
                 let mut text = count;
                 if summary.skipped > 0 {
-                    text.push_str(&format!("，{} 個項目無法讀取", summary.skipped));
+                    let what = if searching { "位置" } else { "項目" };
+                    text.push_str(&format!("，{} 個{what}無法讀取", summary.skipped));
                 }
                 if summary.truncated {
                     text.push_str("，清單可能不完整");
@@ -1012,106 +905,96 @@ impl Browser {
             }
         }
     }
-
-    fn render_status(&self) -> impl IntoElement {
-        let count = self.count_label();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(20.))
-            .h(px(30.))
-            .px(px(16.))
-            .text_size(px(12.))
-            .text_color(theme::muted())
-            .border_t_1()
-            .border_color(theme::line())
-            .child(
-                div()
-                    .id("count")
-                    .role(Role::Status)
-                    .aria_label(count.clone())
-                    .child(count),
-            )
-            .when_some(self.selected_entry(), |bar, entry| {
-                bar.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("已選取：{}", entry.name)),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(self.notice.clone(), |bar, notice| {
-                bar.child(
-                    div()
-                        .id("notice")
-                        .role(Role::Status)
-                        .aria_label(notice.clone())
-                        .text_color(theme::accent())
-                        .child(notice),
-                )
-            })
-    }
 }
 
-impl Focusable for Browser {
+impl Focusable for Pane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.list_focus.clone()
     }
 }
 
-impl Render for Browser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for Pane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_list_focus(window, cx);
+        self.close_unfocused_menu(window);
+        self.sync_layout(window);
+        let header = (self.mode == ViewMode::Details)
+            .then(|| self.render_header(window, cx).into_any_element());
+        let sidebar = (sidebar_width(window) > px(0.))
+            .then(|| self.render_sidebar(window, cx).into_any_element());
         div()
-            .key_context("Browser")
-            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
-            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
-            .on_action(cx.listener(|this, _: &GoUp, _, cx| this.go_up(cx)))
-            .on_action(cx.listener(|this, _: &Reload, _, cx| this.reload(cx)))
-            .on_action(cx.listener(|this, _: &FocusPath, window, cx| {
-                this.path_input
-                    .update(cx, |input, cx| input.select_all_text(cx));
-                window.focus(&this.path_input.focus_handle(cx), cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
-                window.focus(&this.filter_input.focus_handle(cx), cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
-            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.scrollbar_grab = None),
-            )
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::page())
-            .font_family(theme::FONT)
-            .text_size(px(13.))
-            .line_height(px(20.))
-            .text_color(theme::text())
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_sidebar(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(8.))
-                            .bg(theme::surface())
-                            .child(self.render_header(cx))
-                            .child(self.render_list(cx)),
-                    ),
+                div().flex().flex_1().min_h_0().children(sidebar).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .bg(theme::surface())
+                        .child(self.render_tools(cx))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .children(header)
+                                .child(self.render_list(cx))
+                                .child(self.wheel_area(cx)),
+                        ),
+                ),
             )
-            .child(self.render_status())
+            .child(self.render_status(window, cx))
+            .children(self.render_menu_backdrop(cx))
+            .children(self.render_confirm(cx))
+    }
+}
+
+/// 接近視窗的最小寬度時，縮減側邊欄與欄寬，把空間留給名稱。
+fn is_narrow(window: &Window) -> bool {
+    window.viewport_size().width < px(960.)
+}
+
+/// 空間不足，隱藏左側導覽與次要文字。
+fn window_is_compact(window: &Window) -> bool {
+    window.viewport_size().width <= px(800.)
+}
+
+/// 左側導覽的寬度，與樣稿相同；0 為不顯示。
+fn sidebar_width(window: &Window) -> Pixels {
+    if window_is_compact(window) {
+        px(0.)
+    } else if window.viewport_size().width <= px(1050.) {
+        px(165.)
+    } else {
+        px(202.)
+    }
+}
+
+/// 常用位置的圖示。
+fn place_symbol(label: &str) -> &'static str {
+    match label {
+        "桌面" => icon::DESKTOP,
+        "下載" => icon::DOWNLOAD,
+        "圖片" => icon::PICTURES,
+        "音樂" => icon::MUSIC,
+        "影片" => icon::VIDEO,
+        _ => icon::DOCUMENT,
+    }
+}
+
+/// 修改日期、類型與大小的欄寬。
+fn column_widths(window: &Window) -> [Pixels; 3] {
+    if is_narrow(window) {
+        [px(126.), px(90.), px(72.)]
+    } else {
+        [theme::DATE_WIDTH, theme::TYPE_WIDTH, theme::SIZE_WIDTH]
     }
 }
 
@@ -1122,14 +1005,6 @@ fn glyph(symbol: &'static str, color: gpui::Hsla) -> gpui::Div {
         .text_size(px(15.))
         .text_color(color)
         .child(symbol)
-}
-
-fn entry_icon(is_folder: bool) -> gpui::Div {
-    if is_folder {
-        folder_icon(theme::folder_fill(), theme::folder_line())
-    } else {
-        glyph(icon::FILE, theme::file_line())
-    }
 }
 
 /// 系統圖示字型沒有橫式資料夾，以標籤加本體兩個方塊繪製。
@@ -1159,6 +1034,42 @@ fn sidebar_heading(text: &'static str) -> gpui::Div {
         .pb(px(4.))
         .text_size(px(12.))
         .text_color(theme::label())
+        .child(text)
+}
+
+/// 可用鍵盤切換的核取方塊。
+fn check_box(
+    id: &'static str,
+    text: &'static str,
+    label: &'static str,
+    checked: bool,
+) -> Stateful<gpui::Div> {
+    let (toggled, mark, color) = if checked {
+        (Toggled::True, icon::CHECKED, theme::accent())
+    } else {
+        (Toggled::False, icon::UNCHECKED, theme::label())
+    };
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(toggled)
+        .focusable()
+        .tab_stop(true)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(5.))
+        .h(px(32.))
+        .px(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .focus_visible(|style| style.border_color(theme::accent()))
+        .child(glyph(mark, color))
         .child(text)
 }
 

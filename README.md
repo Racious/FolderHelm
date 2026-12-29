@@ -1,6 +1,6 @@
 # FolderHelm
 
-FolderHelm 是以 Rust 和 GPUI 製作的 Windows 唯讀檔案瀏覽器。首次使用請至 [GitHub Releases](https://github.com/Racious/FolderHelm/releases/latest) 下載並執行 `FolderHelm-win-Setup.exe`。0.1.0 原型需手動安裝一次。
+FolderHelm 是以 Rust 和 GPUI 製作的 Windows 檔案瀏覽器，可用預設程式開啟檔案，本身不修改檔案。首次使用請至 [GitHub Releases](https://github.com/Racious/FolderHelm/releases/latest) 下載並執行 `FolderHelm-win-Setup.exe`。0.1.0 原型需手動安裝一次。
 
 ## 環境
 
@@ -73,13 +73,34 @@ target\release\folderhelm.exe --demo-100k --measure 2>&1 | Out-Host
 
 | 按鍵 | 動作 |
 |---|---|
-| ↑ ↓ PageUp PageDown Home End | 移動選取 |
-| Enter | 進入選取的資料夾 |
+| ↑ ↓ ← → PageUp PageDown Home End | 移動選取；多欄檢視中，↑ ↓ 移動一排 |
+| Ctrl+滾輪 | 在清單上逐級切換檢視 |
+| Enter | 進入選取的資料夾，或用預設程式開啟檔案 |
 | Alt+← 或 Backspace、Alt+→、Alt+↑ | 上一頁、下一頁、上一層 |
 | Ctrl+L 或 Alt+D | 編輯路徑 |
-| Ctrl+F | 篩選目前資料夾；Esc 清除 |
+| Ctrl+F | 輸入篩選或搜尋文字；Esc 清除 |
 | F5 | 重新整理 |
+| Ctrl+T、Ctrl+W | 新增、關閉分頁 |
+| Ctrl+Tab、Ctrl+Shift+Tab | 切換到右側、左側的分頁 |
 | Ctrl+, | 開啟設定 |
+
+## 瀏覽
+
+- **路徑列**：點選任一層即可前往，磁碟固定在最左側；路徑較長時以滾輪捲動。按鉛筆圖示、路徑列空白處或 Ctrl+L 可手動輸入。
+- **檢視**：詳細資料、清單、小圖示、中圖示、大圖示、特大圖示，可用上方按鈕、底部滑桿與加減按鈕，或 Ctrl+滾輪切換。切換時不重新讀取資料夾，排序、搜尋與選取維持不變。檔案種類以內建圖示區分。
+- **縮圖**：中圖示以上的檢視會顯示本機 JPEG、PNG 與靜態 WebP 的縮圖，在背景讀取。可用上方的「縮圖」逐分頁開關。圖片超過 32 MiB、任一邊超過 16,384 像素、總像素超過 4,000 萬、解碼所需記憶體過大，或內容損壞、為動態圖片時，顯示一般圖示。標示為僅存於雲端的檔案不讀取，也顯示一般圖示。縮圖只保留在記憶體，按 F5 重新讀取。
+- **排序**：由右上方的選單選擇名稱、修改日期、類型或大小，旁邊的按鈕切換遞增與遞減。詳細資料也可點選欄位標題，再點一次則反向。資料夾沒有大小，依大小遞增時排在最前面。
+- **篩選與搜尋**：預設只篩選目前資料夾。勾選「含子資料夾」並輸入文字後，會搜尋目前資料夾及所有子資料夾的檔名，每筆結果下方顯示所在位置。不分大小寫，只比對檔名，不搜尋檔案內容。
+- **分頁**：新分頁從目前位置開始，以詳細資料顯示，之後各自保留檢視、路徑、歷史、排序、搜尋、選取與捲動位置。分頁較多時以滾輪捲動。關閉程式後不保留。
+
+## 開啟檔案
+
+雙擊檔案或按 Enter，會交給 Windows 的預設程式開啟；單擊只選取。按住 Enter 不放只算一次。
+
+- **先詢問的類型**：依副檔名辨識常見的應用程式、腳本、安裝程式、捷徑（`.lnk`、`.url`）與系統設定檔，再加上 Windows 列為有風險的副檔名。兩者都未涵蓋的類型不會詢問。詢問時，畫面顯示完整名稱、位置與類型，看不見或會改變文字方向的字元以代碼表示。預設停在「取消」，每次同意只開啟一次。
+- **詢問失效**：重新整理、排序、篩選，或切換、關閉分頁時，尚未交給 Windows 的開啟會取消。同意後會再次比對檔案的識別碼、大小與時間，有變動就不開啟；如果檔案在原處被改寫，而這些資訊都沒有改變，則無法察覺。
+- **Windows 的提示**：SmartScreen 或系統管理員權限等提示仍由 Windows 顯示，FolderHelm 不會略過。
+- **只在一般瀏覽提供**：`--demo-100k`、`--measure` 與 `--probe` 都不會開啟檔案。
 
 ## 檢查更新
 
@@ -90,9 +111,17 @@ target\release\folderhelm.exe --demo-100k --measure 2>&1 | Out-Host
 ## 已知限制
 
 
-- 不開啟檔案，也沒有複製、移動、改名、刪除、分頁、預覽或右鍵選單。
+- 沒有複製、移動、改名、刪除、預覽或右鍵選單，也不能選擇用其他程式開啟。
+- 不開啟連結（符號連結）檔案，以及名稱或上層資料夾以句點、空白結尾，或使用 `CON`、`NUL` 等裝置名稱的檔案，因為 Windows 可能把它們當成另一個檔案。這些項目仍可瀏覽。
+- 不開啟完整路徑達 260 個字元的檔案。
+- 只依副檔名判斷是否詢問，不檢查內容，也不檢查捷徑的目標。Office 巨集等文件內的程式，由開啟它的程式把關。
+- 交給 Windows 之後，FolderHelm 無法控制預設程式如何處理檔案；最後一次核對與實際開啟之間仍有極短的空檔。
 - 只瀏覽本機磁碟。網路共用、已對應的網路磁碟與 `subst` 磁碟一律拒絕。
 - 路徑中任何一層是連結或掛接點（符號連結、目錄連接點、掛接到資料夾的磁碟區）就不開啟，即使目標在本機也一樣，因為不連線無法確認去向。連結仍會列在清單中。
+- 搜尋子資料夾時不進入連結與掛接點，連結本身仍會列出。無法讀取的位置會略過，並在下方顯示數量。
+- 搜尋每次都重新讀取磁碟，沒有索引；範圍很大時需要等候，可隨時清除文字或離開來中止。
+- 最後一個分頁不能關閉。
+- 視窗寬度在 800 以下時隱藏左側導覽，仍可用路徑列前往其他位置。
 - 雲端同步資料夾視為本機資料夾；瀏覽時，同步軟體可能自行連線。
 - 篩選後，被隱藏的項目會取消選取，清除篩選也不會恢復。
 - 名稱依字元碼與數字大小排序，中文順序與檔案總管不同。
@@ -119,7 +148,13 @@ New-Item -ItemType Directory -Force target\probe | Out-Null; Set-Content target\
 
 ## 安裝套件
 
-在乾淨的 Windows x64 工作目錄以 Windows PowerShell 5.1 執行 `./packaging/windows/pack.ps1`。需要 .NET 8、Node.js 22 和上列建置環境。腳本核對 vpk 1.2.161 的雜湊，以 +crt-static 建置，並透過 Visual Studio 的 dumpbin 檢查主程式有無動態 CRT 相依，輸出至 `target/vp-release`，不執行安裝。以 `node --test packaging/windows/vp-release.test.mjs` 離線測試傳遞及簽章流程。
+在乾淨的 Windows x64 工作目錄以 Windows PowerShell 5.1 執行 `./packaging/windows/pack.ps1`。需要 .NET 8、Node.js 22 和上列建置環境。腳本先確認 `Cargo.toml` 與 `Cargo.lock` 的版號一致、圖示資源齊全，再核對 vpk 1.2.161 的雜湊，以 +crt-static 建置，並透過 Visual Studio 的 dumpbin 檢查主程式有無動態 CRT 相依，輸出至 `target/vp-release`，不執行安裝。以 `node --test packaging/windows/vp-release.test.mjs` 離線測試傳遞及簽章流程。
+
+程式圖示的原稿是 `assets/icon` 的 `folderhelm.svg`，24 像素以下使用簡化的 `small.svg`；`FolderHelm.ico` 含 16 至 256 像素共 17 種尺寸。`build.rs` 以 Windows SDK 的 `rc.exe` 編進執行檔，安裝程式使用同一個檔案。核對執行檔與視窗實際使用的圖示：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\test-icon.ps1 -Path target\release\folderhelm.exe -Window target\release\folderhelm.exe
+```
 
 ## 發行
 

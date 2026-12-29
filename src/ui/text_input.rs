@@ -1,7 +1,7 @@
 //! 單行文字輸入，支援輸入法組字。
 //!
 //! 改寫自 GPUI 官方範例 `crates/gpui/examples/input.rs`（Apache-2.0），
-//! 增加水平捲動、送出／取消事件與助讀資訊。
+//! 增加水平捲動、送出／取消事件、可更換的說明文字與助讀資訊。
 
 use std::ops::Range;
 
@@ -114,6 +114,13 @@ impl TextInput {
     /// 組字中的文字；沒有組字時為 `None`。
     pub fn marked_text(&self) -> Option<&str> {
         self.marked_range.clone().map(|range| &self.content[range])
+    }
+
+    /// 更換說明文字，內容為空時也顯示這段文字。
+    pub fn set_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.label = label.into();
+        self.placeholder = self.label.clone();
+        cx.notify();
     }
 
     /// 由程式改寫內容，不發出 `Changed`。

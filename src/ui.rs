@@ -8,6 +8,7 @@ pub mod settings;
 pub mod text_input;
 pub mod theme;
 pub mod update;
+mod window_icon;
 
 use gpui::{
     App, AppContext, Bounds, Entity, Pixels, Render, Size, TitlebarOptions, Window, WindowBounds,
@@ -16,6 +17,7 @@ use gpui::{
 
 use crate::{
     cli::{Launch, Location},
+    open,
     update::cleanup,
 };
 
@@ -51,7 +53,7 @@ pub fn open_window_with<V: 'static + Render>(
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<WindowHandle<V>> {
     let bounds = Bounds::centered(None, window_size, cx);
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(min_size),
@@ -62,8 +64,14 @@ pub fn open_window_with<V: 'static + Render>(
             }),
             ..Default::default()
         },
-        build,
-    )
+        |window, cx| {
+            let view = build(window, cx);
+            window_icon::follow_scale(&view, window, cx);
+            view
+        },
+    )?;
+    window_icon::apply();
+    Ok(opened)
 }
 
 /// 只有一般瀏覽提供更新；示範、量測與探測模式都不連線，也不查詢更新狀態。
@@ -95,6 +103,8 @@ pub fn launch(launch: Launch, cx: &mut App) -> anyhow::Result<()> {
                 update::UpdateServices::production(),
                 |cx| {
                     let window = open_browser(location, cx)?;
+                    // 唯一接上系統的位置；示範、量測、探測模式與測試都不會開啟檔案。
+                    window.update(cx, |browser, _, cx| browser.set_opener(open::system(), cx))?;
                     // 已領取上一次的結果，也確認沒有更新正在進行。在背景執行，不等待。
                     cleanup::start();
                     Ok(window)

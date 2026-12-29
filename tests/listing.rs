@@ -12,7 +12,7 @@ use folderhelm::{
     demo,
     entry::{Entry, EntryKind, format_size, natural_cmp},
     enumerate::{CancelToken, ListError, Summary, enumerate_folder, send_batches},
-    listing::{Listing, Status, Update},
+    listing::{Listing, SortColumn, SortOrder, Status, Update},
     paths::{check_local, check_local_with, is_local, is_local_device, parse_input},
 };
 
@@ -374,4 +374,51 @@ fn labels_are_readable() {
     dated.modified =
         Some(std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(86_400));
     assert!(dated.modified_label().starts_with("19"));
+}
+
+#[test]
+fn four_columns_use_raw_values_and_stale_results_do_not_replace_newer_sorts() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let mut listing = Listing::default();
+    let g = listing.begin();
+    let mut a = file("photo10.JPG");
+    a.size = Some(10000);
+    a.modified = Some(UNIX_EPOCH + Duration::from_secs(1));
+    let mut b = file("photo2.jpg");
+    b.size = Some(1024);
+    b.modified = Some(UNIX_EPOCH);
+    let mut d = file("z.csv");
+    d.size = None;
+    let mut e = d.clone();
+    e.relative_parent = Some(Path::new("another").into());
+    listing.apply(g, Update::Batch(vec![d, b, e, a]));
+    let stale = listing.request_view();
+    listing.sort_by(SortColumn::Type);
+    sort(&mut listing);
+    assert!(!listing.apply_view(stale.compute()));
+    assert_eq!(
+        listing.names(),
+        ["z.csv", "z.csv", "photo2.jpg", "photo10.JPG"]
+    );
+    assert_eq!(
+        listing.entry_at(1).unwrap().relative_path(),
+        Path::new("another").join("z.csv")
+    );
+    listing.sort_by(SortColumn::Modified);
+    assert_eq!(listing.column(), SortColumn::Modified);
+    sort(&mut listing);
+    assert_eq!(listing.entry_at(3).unwrap().name, "photo10.JPG");
+    listing.sort_by(SortColumn::Size);
+    sort(&mut listing);
+    assert_eq!(listing.entry_at(2).unwrap().size, Some(1024));
+    listing.sort_by(SortColumn::Size);
+    sort(&mut listing);
+    assert_eq!(listing.order(), SortOrder::Descending);
+    assert_eq!(listing.entry_at(0).unwrap().size, Some(10000));
+    listing.sort_by(SortColumn::Name);
+    sort(&mut listing);
+    assert_eq!(
+        listing.names(),
+        ["photo2.jpg", "photo10.JPG", "z.csv", "z.csv"]
+    );
 }
