@@ -9,5 +9,6 @@ pub mod ole_drag;
 pub mod open;
 pub mod paths;
 pub mod search;
+pub mod thumbnail;
 pub mod ui;
 pub mod update;

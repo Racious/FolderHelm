@@ -607,6 +607,7 @@ fn the_frame_fits_every_window_width(cx: &mut TestAppContext) {
             "edit-path",
             "sort-order",
             "sort-menu",
+            "thumbnails",
             "mode-name",
             "zoom-out",
             "view-slider",

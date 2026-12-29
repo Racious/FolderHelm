@@ -7,6 +7,7 @@ mod navigation;
 mod open;
 mod search;
 mod tabs;
+mod thumbnails;
 mod view;
 mod view_controls;
 
@@ -16,19 +17,21 @@ use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Role, ScrollHandle,
-    SharedString, Stateful, Task, UniformListScrollHandle, Window, actions, canvas, div, fill,
-    point, prelude::*, px, size, uniform_list,
+    SharedString, Stateful, Task, Toggled, UniformListScrollHandle, Window, actions, canvas, div,
+    fill, point, prelude::*, px, size, uniform_list,
 };
 
 pub use grid::split_name;
 pub use icons::FileIcon;
 pub use search::Scope;
 pub use tabs::Browser;
+pub use thumbnails::{DrawnThumbnail, TextureUse, Thumbnails};
 pub use view::{Layout, ViewMode, moved};
 
 use confirm::ConfirmFocus;
 use grid::GridState;
 use open::Opening;
+use thumbnails::PaneThumbnails;
 use view_controls::{ViewControls, column_label};
 
 use super::{
@@ -161,6 +164,8 @@ pub struct Pane {
     /// 只屬於這個分頁，在分頁內前往其他位置時保留。
     mode: ViewMode,
     grid: GridState,
+    /// 與檢視相同，只屬於這個分頁，並在分頁內保留。
+    thumbnails: PaneThumbnails,
     /// 上一次單擊的項目，第二下落在同一項才算雙擊。畫面內容或排列改變時清除。
     pressed: Option<u32>,
     list_focus: FocusHandle,
@@ -236,6 +241,7 @@ impl Pane {
             scope,
             mode: ViewMode::default(),
             grid: GridState::default(),
+            thumbnails: PaneThumbnails::default(),
             pressed: None,
             list_focus,
             scroll: UniformListScrollHandle::new(),
@@ -251,6 +257,9 @@ impl Pane {
             confirm_focus: ConfirmFocus::new(cx),
             controls: ViewControls::new(cx),
         };
+        let weak = cx.weak_entity();
+        cx.on_release(move |_, cx| Thumbnails::release(weak, cx))
+            .detach();
         this.load(cx);
         this
     }
@@ -328,6 +337,7 @@ impl Pane {
         self.notice = None;
         self.timings = LoadTimings::start();
         self.sort_task = Task::ready(());
+        self.renew_thumbnails(cx);
         self.reset_path(cx);
 
         let generation = self.listing.begin();
@@ -803,6 +813,7 @@ impl Pane {
                 .pl(self.mode.padding())
                 .pr(self.mode.padding() + theme::SCROLLBAR_WIDTH),
             )
+            .child(self.track_thumbnails(cx))
             .child(
                 div()
                     .id("scrollbar")
@@ -1023,6 +1034,42 @@ fn sidebar_heading(text: &'static str) -> gpui::Div {
         .pb(px(4.))
         .text_size(px(12.))
         .text_color(theme::label())
+        .child(text)
+}
+
+/// 可用鍵盤切換的核取方塊。
+fn check_box(
+    id: &'static str,
+    text: &'static str,
+    label: &'static str,
+    checked: bool,
+) -> Stateful<gpui::Div> {
+    let (toggled, mark, color) = if checked {
+        (Toggled::True, icon::CHECKED, theme::accent())
+    } else {
+        (Toggled::False, icon::UNCHECKED, theme::label())
+    };
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(toggled)
+        .focusable()
+        .tab_stop(true)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(5.))
+        .h(px(32.))
+        .px(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .focus_visible(|style| style.border_color(theme::accent()))
+        .child(glyph(mark, color))
         .child(text)
 }
 

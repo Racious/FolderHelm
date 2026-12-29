@@ -66,6 +66,7 @@ impl Pane {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reread_thumbnails(cx);
         let visit = self.current_visit(cx);
         self.show(visit, cx);
     }

@@ -7,7 +7,10 @@ use gpui::{
     ScrollWheelEvent, Size, Stateful, Window, canvas, div, point, prelude::*, px,
 };
 
-use super::{Layout, Pane, ViewMode, column_widths, icons::FileIcon, moved, search, sidebar_width};
+use super::{
+    Layout, Pane, ViewMode, column_widths, icons::FileIcon, moved, search, sidebar_width,
+    thumbnails,
+};
 use crate::{entry::Entry, ui::theme};
 
 /// 副檔名比整個名稱欄還寬時，留給主檔名的寬度。
@@ -333,7 +336,10 @@ impl Pane {
             .justify_center()
             .size(mode.frame())
             .debug_selector(|| format!("icon-{item}"))
-            .child(FileIcon::of(entry).draw(mode.icon()));
+            .map(|icon| match self.thumbnail(entry, window, cx) {
+                Some(image) => icon.child(thumbnails::draw(image, mode.frame())),
+                None => icon.child(FileIcon::of(entry).draw(mode.icon())),
+            });
         let name = div()
             .min_w_0()
             .max_w_full()

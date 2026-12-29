@@ -1,8 +1,8 @@
 //! 名稱篩選，以及切換成搜尋子資料夾。
 
-use gpui::{Context, Entity, Focusable, Role, SharedString, Toggled, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Focusable, Role, Window, div, prelude::*, px};
 
-use super::{Pane, glyph, is_narrow};
+use super::{Pane, check_box, glyph, is_narrow};
 use crate::{
     cli::Location,
     entry::Entry,
@@ -118,11 +118,6 @@ impl Pane {
     ) -> impl IntoElement + use<> {
         let subfolders = self.scope == Scope::Subfolders;
         let has_text = !self.filter_input.read(cx).text().is_empty();
-        let (toggled, mark) = if subfolders {
-            (Toggled::True, icon::CHECKED)
-        } else {
-            (Toggled::False, icon::UNCHECKED)
-        };
         let focused = self.filter_input.focus_handle(cx).is_focused(window);
         let field = div()
             .flex()
@@ -186,43 +181,16 @@ impl Pane {
             .gap(px(4.))
             .child(field)
             .child(
-                div()
-                    .id("scope")
-                    .debug_selector(|| "scope".into())
-                    .role(Role::CheckBox)
-                    .aria_label("包含子資料夾")
-                    .aria_toggled(toggled)
-                    .focusable()
-                    .tab_stop(true)
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(5.))
-                    .h(px(32.))
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::hover()))
-                    .focus_visible(|style| style.border_color(theme::accent()))
-                    .child(glyph(
-                        mark,
-                        if subfolders {
-                            theme::accent()
-                        } else {
-                            theme::label()
-                        },
-                    ))
-                    .child(SharedString::from("含子資料夾"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                check_box("scope", "含子資料夾", "包含子資料夾", subfolders).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         let scope = if subfolders {
                             Scope::Folder
                         } else {
                             Scope::Subfolders
                         };
                         this.set_scope(scope, cx);
-                    })),
+                    },
+                )),
             )
     }
 }

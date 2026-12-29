@@ -9,7 +9,8 @@ use gpui::{
 };
 
 use super::{
-    FocusNext, FocusPrevious, Pane, ViewMode, glyph, icons, tool_button, window_is_compact,
+    FocusNext, FocusPrevious, Pane, ViewMode, check_box, glyph, icons, tool_button,
+    window_is_compact,
 };
 use crate::{
     listing::{SortColumn, SortOrder},
@@ -113,15 +114,33 @@ impl Pane {
             .border_color(theme::line())
             .child(
                 div()
-                    .id("modes")
-                    .role(Role::Toolbar)
-                    .aria_label("檢視")
                     .flex()
                     .flex_wrap()
-                    .gap(px(2.))
-                    .children(modes),
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("modes")
+                            .role(Role::Toolbar)
+                            .aria_label("檢視")
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(2.))
+                            .children(modes),
+                    )
+                    .child(self.render_thumbnail_switch(cx)),
             )
             .child(self.render_sort(cx))
+    }
+
+    fn render_thumbnail_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let enabled = self.thumbnails();
+        check_box("thumbnails", "縮圖", "顯示圖片縮圖", enabled)
+            .aria_description("用於中圖示、大圖示與特大圖示")
+            .on_click(cx.listener(move |this, event, window, cx| {
+                this.set_thumbnails(!enabled, cx);
+                this.after_control(event, window, cx);
+            }))
     }
 
     fn render_mode(&self, mode: ViewMode, cx: &mut Context<Self>) -> impl IntoElement + use<> {

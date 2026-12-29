@@ -9,8 +9,8 @@ use gpui::{
 
 use super::{
     CloseTab, FocusFilter, FocusNext, FocusPath, FocusPrevious, GoBack, GoForward, GoUp, NewTab,
-    NextTab, OpenSettings, Pane, PreviousTab, Reload, folder_icon, glyph, icons, tool_button,
-    window_is_compact,
+    NextTab, OpenSettings, Pane, PreviousTab, Reload, folder_icon, glyph, icons,
+    thumbnails::Textures, tool_button, window_is_compact,
 };
 use crate::{
     cli::Location,
@@ -59,6 +59,7 @@ pub struct Browser {
     updater: Option<Entity<Updater>>,
     /// 預設為 `None`，不能開啟檔案；只有一般瀏覽才接上系統。
     opener: Option<Arc<dyn Opener>>,
+    pub(super) textures: Textures,
 }
 
 impl Browser {
@@ -87,6 +88,7 @@ impl Browser {
             places,
             updater: None,
             opener: None,
+            textures: Textures::default(),
         };
         this.open_tab(location, window, cx);
         this
@@ -112,10 +114,13 @@ impl Browser {
         self.open_tab(location, window, cx);
     }
 
-    /// 切換分頁，焦點移到檔案清單。離開的分頁放棄尚未完成的開檔請求。
+    /// 切換分頁，焦點移到檔案清單。離開的分頁放棄尚未完成的開檔與縮圖。
     pub fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         for tab in &self.tabs {
-            tab.pane.update(cx, Pane::cancel_opening);
+            tab.pane.update(cx, |pane, cx| {
+                pane.cancel_opening(cx);
+                pane.release_thumbnails(cx);
+            });
         }
         self.active = index.min(self.tabs.len() - 1);
         self.reveal_active = true;
@@ -128,8 +133,11 @@ impl Browser {
         if self.tabs.len() == 1 || index >= self.tabs.len() {
             return;
         }
-        // 其他地方可能仍持有這個分頁，不能只靠它釋放時才取消開檔。
-        self.tabs[index].pane.update(cx, Pane::cancel_opening);
+        // 其他地方可能仍持有這個分頁，不能只靠它釋放時才取消。
+        self.tabs[index].pane.update(cx, |pane, cx| {
+            pane.cancel_opening(cx);
+            pane.release_thumbnails(cx);
+        });
         self.tabs.remove(index);
         // 關閉目前的分頁後，由右側的分頁遞補。
         let active = if index < self.active {
@@ -416,5 +424,6 @@ impl Render for Browser {
             .text_color(theme::text())
             .child(strip)
             .child(div().flex_1().min_h_0().child(self.pane().clone()))
+            .child(self.track_textures(cx))
     }
 }
