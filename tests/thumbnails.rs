@@ -440,6 +440,7 @@ fn reloading_never_shows_the_old_contents(cx: &mut TestAppContext) {
     assert_eq!((again.decoded, again.failed), (1, 1));
 
     let written = fs::metadata(&path).unwrap().modified().unwrap();
+    wait_for_file_clock(&root);
     fs::write(&path, &green).unwrap();
     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_modified(written).unwrap();

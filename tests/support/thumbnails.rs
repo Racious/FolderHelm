@@ -123,3 +123,21 @@ pub fn webp_canvas(flags: u8, width: u32, height: u32) -> [u8; 10] {
         flags, 0, 0, 0, width[0], width[1], width[2], height[0], height[1], height[2],
     ]
 }
+
+/// 等到檔案系統的時間前進，之後的寫入才會有不同的變更時間。
+///
+/// 時間的刻度可能超過十毫秒，緊接著的兩次寫入會記錄成同一刻。
+pub fn wait_for_file_clock(folder: &std::path::Path) {
+    let probe = folder.join("時刻.tmp");
+    let now = || {
+        std::fs::write(&probe, b"now").unwrap();
+        std::fs::metadata(&probe).unwrap().modified().unwrap()
+    };
+    let start = now();
+    let waited = std::time::Instant::now();
+    while now() <= start {
+        assert!(waited.elapsed().as_secs() < 5, "檔案系統的時間沒有前進");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::fs::remove_file(&probe).unwrap();
+}

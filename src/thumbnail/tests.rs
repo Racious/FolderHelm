@@ -297,6 +297,7 @@ fn real_files_are_read_and_released() {
 
         // 長度、修改時間都相同的覆寫，仍看得出不同。
         let written = std::fs::metadata(&exact).unwrap().modified().unwrap();
+        wait_for_file_clock(&root);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&exact)
