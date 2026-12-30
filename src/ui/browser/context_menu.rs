@@ -25,6 +25,8 @@ enum Command {
     Open,
     NewTab,
     Reveal,
+    Create,
+    Rename,
     CopyPath,
     CopyName,
     Reload,
@@ -39,6 +41,8 @@ impl Command {
         match self {
             Self::Open => "開啟",
             Self::NewTab => "在新分頁開啟",
+            Self::Rename => "重新命名",
+            Self::Create => "新增資料夾",
             Self::Reveal => "在檔案總管中顯示",
             Self::CopyPath if target.name.is_none() && target.batch.is_empty() => "複製目前路徑",
             Self::CopyPath => "複製路徑",
@@ -57,6 +61,7 @@ impl Command {
 }
 
 struct Popup {
+    writable: bool,
     target: Subject,
     at: Point<Pixels>,
     branch: Option<Command>,
@@ -70,6 +75,13 @@ impl Popup {
             Some(Sort) => COLUMNS.map(Column).to_vec(),
             Some(View) => ViewMode::ALL.map(Mode).to_vec(),
             _ if !self.target.batch.is_empty() => vec![CopyPath, CopyName],
+            _ if self.writable && self.target.name.is_none() => {
+                vec![Create, Reload, Sort, View, CopyPath]
+            }
+            _ if self.writable && self.target.folder => {
+                vec![Open, NewTab, Reveal, Rename, CopyPath, CopyName]
+            }
+            _ if self.writable => vec![Open, Reveal, Rename, CopyPath, CopyName],
             _ if self.target.name.is_none() => vec![Reload, Sort, View, CopyPath],
             _ if self.target.folder => vec![Open, NewTab, Reveal, CopyPath, CopyName],
             _ => vec![Open, Reveal, CopyPath, CopyName],
@@ -134,6 +146,12 @@ impl Pane {
             },
         };
         self.context.popup = Some(Popup {
+            writable: self.edit.enabled
+                && target.path.is_some()
+                && match &target.name {
+                    Some(n) => n.to_str().is_some(),
+                    None => !self.searching(),
+                },
             target,
             at,
             branch: None,
@@ -323,6 +341,12 @@ impl Pane {
                     self.notice = None;
                 } else {
                     self.notice = Some("名稱含無法以 Unicode 表示的字元，無法複製".into());
+                }
+            }
+            Command::Create => self.create_folder(cx),
+            Command::Rename => {
+                if path == self.selected_path() {
+                    self.rename_selected(cx)
                 }
             }
             Command::Reload => self.reload(cx),

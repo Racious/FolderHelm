@@ -88,23 +88,44 @@ impl Pane {
 
     /// 詢問因重新整理等操作消失後，把焦點還給清單，否則按鍵不再有作用。
     pub(super) fn restore_list_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.opening, Opening::Asking(_)) && self.confirm_focus.contains(window) {
+        if !self.edit.asking
+            && !matches!(self.opening, Opening::Asking(_))
+            && self.confirm_focus.contains(window)
+        {
             window.focus(&self.list_focus, cx);
         }
     }
 
     pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let Opening::Asking(question) = &self.opening else {
+        let (id, title, approve, explanation, [name, place, kind]) = if self.edit.asking {
+            let old = &self.edit.current.as_ref()?.item.path;
+            (
+                None,
+                "確定要變更副檔名嗎？",
+                "變更副檔名",
+                Some("變更後，原本的程式可能無法開啟檔案。"),
+                [
+                    visible(old.file_name()?),
+                    visible(old.parent()?.as_os_str()),
+                    visible(OsStr::new(self.edit.input.read(cx).text().as_str())),
+                ],
+            )
+        } else if let Opening::Asking(question) = &self.opening {
+            (
+                Some(question.id),
+                "要開啟這個檔案嗎？",
+                "仍要開啟",
+                question.target.risk().map(|risk| risk.explanation()),
+                self.question()?,
+            )
+        } else {
             return None;
         };
-        let id = question.id;
-        let explanation = question.target.risk().map(|risk| risk.explanation());
-        let [name, place, kind] = self.question()?;
         let dialog = div()
             .id("open-confirm")
             .debug_selector(|| "open-confirm".into())
             .role(Role::AlertDialog)
-            .aria_label("要開啟這個檔案嗎？")
+            .aria_label(title)
             .aria_description(format!(
                 "{name}。{kind}。{}",
                 explanation.unwrap_or_default()
@@ -118,7 +139,7 @@ impl Pane {
             })
             // 滑鼠不移動焦點。否則連點落在「仍要開啟」後，下一次 Enter 會變成同意。
             .capture_any_mouse_down(|_, window, _| window.prevent_default())
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.cancel_opening(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss_question(cx)))
             // 焦點留在兩個按鈕之間。
             .on_action(
                 cx.listener(|this, _: &FocusNext, window, cx| {
@@ -146,7 +167,7 @@ impl Pane {
                     .text_size(px(16.))
                     .line_height(px(24.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("要開啟這個檔案嗎？"),
+                    .child(title),
             )
             .child(
                 // 名稱與路徑完整顯示，過長時捲動，不截斷。
@@ -159,7 +180,11 @@ impl Pane {
                     .overflow_y_scroll()
                     .child(detail("open-name", "名稱", name))
                     .child(detail("open-place", "位置", place))
-                    .child(detail("open-kind", "類型", kind)),
+                    .child(detail(
+                        "open-kind",
+                        if id.is_none() { "改為" } else { "類型" },
+                        kind,
+                    )),
             )
             .children(explanation.map(|text| div().flex_shrink_0().child(text)))
             .child(
@@ -169,19 +194,23 @@ impl Pane {
                     .justify_end()
                     .gap(px(10.))
                     .child(
-                        button("open-approve", "仍要開啟", false, true)
+                        button("open-approve", approve, false, true)
                             .track_focus(&self.confirm_focus.approve)
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 // 清單上的連點可能剛好落在按鈕上，只接受單獨的一下。
                                 if event.click_count() == 1 {
-                                    this.approve(id, cx);
+                                    if let Some(id) = id {
+                                        this.approve(id, cx)
+                                    } else if this.edit.asking {
+                                        this.submit_name(false, true, cx)
+                                    }
                                 }
                             })),
                     )
                     .child(
                         button("open-cancel", "取消", true, true)
                             .track_focus(&self.confirm_focus.cancel)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_opening(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_question(cx))),
                     ),
             );
         Some(

@@ -2,6 +2,12 @@
 
 mod windows;
 
+/// 檔案操作只比較身分，不以檔案大小或寫入時間判定是否換了項目。
+pub(crate) fn file_key(file: &std::fs::File, folder: bool) -> Result<(u64, u128, u64), OpenError> {
+    let id = windows::identify_handle(file, folder)?;
+    Ok((id.volume, id.file, id.created))
+}
+
 use std::{
     ffi::{OsStr, OsString},
     fmt, io,

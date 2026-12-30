@@ -353,7 +353,29 @@ impl Pane {
                 gpui::MouseButton::Left,
                 cx.listener(|p, _, _, _| p.marquee.blocked = true),
             )
-            .child(file_name(item, entry, layout, window))
+            .map(|name| {
+                if self.edit.current.as_ref().is_some_and(|e| e.index == index) && !self.edit.asking
+                {
+                    name.w_full()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|p, _, _, cx| {
+                                p.edit.outside = false;
+                                cx.stop_propagation()
+                            }),
+                        )
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(|p, _, _, cx| {
+                                p.edit.outside = false;
+                                cx.stop_propagation()
+                            }),
+                        )
+                        .child(self.edit.input.clone())
+                } else {
+                    name.child(file_name(item, entry, layout, window))
+                }
+            })
             .when_some(place, |name, place| {
                 name.child(
                     div()
@@ -403,7 +425,9 @@ impl Pane {
             )
             .on_click(cx.listener(move |this, event, window, cx| {
                 cx.stop_propagation();
-                this.on_row_click(index, event, window, cx)
+                if this.edit.current.is_none() || this.edit.outside {
+                    this.on_row_click(index, event, window, cx)
+                }
             }));
         let faded = |part: gpui::Div| part.when(entry.hidden, |part| part.opacity(0.6));
         Some(if mode.is_stacked() {

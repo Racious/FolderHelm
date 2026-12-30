@@ -73,6 +73,10 @@ pub(super) fn identify_kind(path: &Path, folder: bool) -> Result<Identity, OpenE
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(path)?;
+    identify_handle(&file, folder)
+}
+
+pub(super) fn identify_handle(file: &File, folder: bool) -> Result<Identity, OpenError> {
     let metadata = file.metadata()?;
     let attributes = metadata.file_attributes();
     if (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != folder || (!folder && !metadata.is_file())
@@ -84,7 +88,7 @@ pub(super) fn identify_kind(path: &Path, folder: bool) -> Result<Identity, OpenE
         });
     }
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        let tag = query::<FILE_ATTRIBUTE_TAG_INFO>(&file, FileAttributeTagInfo)
+        let tag = query::<FILE_ATTRIBUTE_TAG_INFO>(file, FileAttributeTagInfo)
             .map_err(open_error)?
             .ReparseTag;
         // 雲端同步與重複資料刪除只改變內容的存放方式，檔案仍是這一個。
@@ -92,7 +96,7 @@ pub(super) fn identify_kind(path: &Path, folder: bool) -> Result<Identity, OpenE
             return Err(OpenError::Redirected);
         }
     }
-    let (volume, id) = match query::<FILE_ID_INFO>(&file, FileIdInfo) {
+    let (volume, id) = match query::<FILE_ID_INFO>(file, FileIdInfo) {
         Ok(info) => (
             info.VolumeSerialNumber,
             u128::from_le_bytes(info.FileId.Identifier),

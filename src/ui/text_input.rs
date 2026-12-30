@@ -75,6 +75,7 @@ pub struct TextInput {
     label: SharedString,
     placeholder: SharedString,
     content: SharedString,
+    compact: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -97,6 +98,7 @@ impl TextInput {
             label: label.into(),
             placeholder: placeholder.into(),
             content: SharedString::default(),
+            compact: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -130,6 +132,17 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
+    }
+
+    pub(crate) fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.selected_range = range;
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
@@ -497,7 +510,7 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(34.))
+            .h(px(if self.compact { 24. } else { 34. }))
             .px(px(10.))
             .flex()
             .items_center()

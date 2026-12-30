@@ -48,6 +48,7 @@ struct Tab {
 
 pub struct Browser {
     /// 至少有一個。
+    pub(super) files: super::operations::Files,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -92,6 +93,7 @@ impl Browser {
         cx.observe_window_bounds(window, |this, _, _| this.reveal_active = true)
             .detach();
         let mut this = Self {
+            files: Default::default(),
             tabs: Vec::new(),
             active: 0,
             next_id: 0,
@@ -115,6 +117,8 @@ impl Browser {
         let places = self.places.clone();
         let opener = self.opener.clone();
         let pane = cx.new(|cx| Pane::new(location, places, opener, window, cx));
+        pane.update(cx, |p, _| p.edit.enabled = self.files.ops.is_some());
+        cx.subscribe(&pane, Self::request).detach();
         cx.subscribe_in(
             &pane,
             window,
@@ -188,6 +192,10 @@ impl Browser {
         let count = self.tabs.len();
         let step = if forward { 1 } else { count - 1 };
         self.activate_tab((self.active + step) % count, window, cx);
+    }
+
+    pub(super) fn panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
+        self.tabs.iter().map(|t| &t.pane)
     }
 
     pub fn tab_count(&self) -> usize {
@@ -410,11 +418,17 @@ impl Render for Browser {
                 cx.listener(|this, _: &Reload, _, cx| this.pane().clone().update(cx, Pane::reload)),
             )
             .on_action(cx.listener(|this, _: &FocusPath, window, cx| {
+                if this.leave_name(false, window, cx) {
+                    return;
+                }
                 this.pane()
                     .clone()
                     .update(cx, |pane, cx| pane.edit_path(window, cx))
             }))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                if this.leave_name(false, window, cx) {
+                    return;
+                }
                 let input = this.pane().read(cx).filter_input().focus_handle(cx);
                 window.focus(&input, cx);
             }))
@@ -431,8 +445,16 @@ impl Render for Browser {
             .on_action(
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
             )
-            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if !this.leave_name(true, window, cx) {
+                    window.focus_next(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                if !this.leave_name(true, window, cx) {
+                    window.focus_prev(cx)
+                }
+            }))
             .on_mouse_move(cx.listener(|this, event, window, cx| {
                 this.pane()
                     .clone()

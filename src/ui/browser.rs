@@ -7,6 +7,7 @@ mod icons;
 mod marquee;
 mod navigation;
 mod open;
+mod operations;
 mod preview;
 mod search;
 mod selection;
@@ -185,6 +186,7 @@ pub struct Pane {
     max_rows_built: usize,
     /// 沒有開檔功能的模式為 `None`。
     opener: Option<Arc<dyn Opener>>,
+    edit: operations::Editor,
     opening: Opening,
     next_question: u64,
     confirm_focus: ConfirmFocus,
@@ -273,6 +275,7 @@ impl Pane {
             timings: LoadTimings::start(),
             max_rows_built: 0,
             opener,
+            edit: operations::Editor::new(window, cx),
             opening: Opening::Idle,
             next_question: 0,
             confirm_focus: ConfirmFocus::new(cx),
@@ -348,6 +351,7 @@ impl Pane {
             self.context.close();
             self.stop_preview(cx);
             self.finish_marquee(cx);
+            self.edit.cancel();
             self.mode = mode;
             cx.notify();
         }
@@ -546,6 +550,12 @@ impl Pane {
 
     /// 按住不放時只算一次，否則會連續開啟同一個檔案。按鍵設定無法分辨，因此在這裡處理。
     fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.current.is_some() || !self.list_focus.is_focused(window) {
+            return;
+        }
+        if self.file_key(event, cx) {
+            return;
+        }
         if self.context_shortcut(event, window, cx) {
             return;
         }
@@ -917,7 +927,11 @@ impl Pane {
             .id("file-list")
             .role(Role::ListBox)
             .aria_label("檔案清單")
-            .key_context(LIST_CONTEXT)
+            // 原位編輯欄是清單的子元素。編輯時停用祖先的清單導覽綁定，
+            // 避免按鍵先被轉成選取動作，繞過 on_list_key 的焦點檢查。
+            .when(self.edit.current.is_none(), |list| {
+                list.key_context(LIST_CONTEXT)
+            })
             .track_focus(&self.list_focus)
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_rows(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_rows(1, cx)))
@@ -1057,6 +1071,7 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_editor(window, cx);
         self.sync_context(window, cx);
         self.restore_list_focus(window, cx);
         self.close_unfocused_menu(window);

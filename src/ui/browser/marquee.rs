@@ -220,6 +220,7 @@ impl Pane {
         w.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture {
                 down.update(cx, |p, cx| {
+                    p.edit.outside = true;
                     p.finish_marquee(cx);
                     if e.button == MouseButton::Left {
                         p.marquee.blocked = false;
@@ -252,6 +253,22 @@ impl Pane {
             }
         });
         w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture
+                && pane.read(cx).edit.outside
+                && pane.read(cx).edit.current.is_some()
+                && !pane.read(cx).edit.asking
+            {
+                // 點選欄頭、換分頁等操作先取消編輯，其餘點擊才送出。
+                let target = pane.clone();
+                let epoch = pane.read(cx).edit.epoch;
+                cx.defer(move |cx| {
+                    target.update(cx, |p, cx| {
+                        if p.edit.epoch == epoch && p.edit.outside {
+                            p.submit_name(true, false, cx)
+                        }
+                    })
+                });
+            }
             if phase == DispatchPhase::Capture
                 && e.button == MouseButton::Left
                 && pane.read(cx).marquee.drag.is_some()

@@ -108,6 +108,7 @@ impl Pane {
         // 詢問出現前按下的滑鼠，不再操作底下的清單、捲軸與滑桿。
         self.pressed = None;
         self.scrollbar_grab = None;
+        self.edit.cancel();
         self.finish_marquee(cx);
         self.end_slider_drag(cx);
         self.next_question += 1;
@@ -168,6 +169,7 @@ impl Pane {
 
     /// 放棄尚未交給系統的請求，包含等候確認的詢問。已經交出的無法收回。
     pub(super) fn cancel_opening(&mut self, cx: &mut Context<Self>) {
+        self.edit.cancel();
         self.finish_marquee(cx);
         self.stop_preview(cx);
         self.context.close();
