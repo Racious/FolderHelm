@@ -650,3 +650,48 @@ fn activation_disabled_and_single_launch(cx: &mut TestAppContext) {
     ui.keys("escape");
     ui.focused();
 }
+
+#[gpui::test]
+fn multi_copy(cx: &mut TestAppContext) {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let long = format!("{}.txt", "文".repeat(220));
+    let mut ui = folder("multi", &["a 中文, 😀.txt", &long, "z/child"], cx);
+    ui.keys("home shift-end");
+    assert_eq!(
+        ui.read(Pane::selection_label).unwrap(),
+        "已選取 3 個項目（1 個資料夾、2 個檔案）　檔案共 8 bytes"
+    );
+    let names = ui.read(|p| {
+        p.listing()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    let paths = names
+        .iter()
+        .map(|n| ui.root.join(n).to_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(paths.iter().any(|p| p.encode_utf16().count() > 260));
+    ui.right_item(1);
+    assert_eq!(ui.read(Pane::selection_count), 3);
+    assert!(ui.cx.debug_bounds("context-action-2").is_none());
+    ui.action("context-action-0");
+    assert_eq!(ui.clipboard(), paths.join("\r\n"));
+    ui.keys("menu");
+    ui.action("context-action-1");
+    let before = names.join("\r\n");
+    assert_eq!(ui.clipboard(), before);
+    let invalid = ui.root.join(OsString::from_wide(&[0xd800, 65]));
+    fs::write(&invalid, []).unwrap();
+    ui.keys("f5 ctrl-a");
+    for keys in ["menu enter", "menu end enter"] {
+        ui.keys(keys);
+        assert_eq!(ui.clipboard(), before);
+        assert!(ui.read(|p| p.notice().unwrap().contains("Unicode")));
+    }
+    ui.keys("home shift-down");
+    ui.right_item(2);
+    assert_eq!(ui.read(Pane::selection_count), 1);
+    assert!(ui.opener.take().is_empty() && ui.opener.revealed().is_empty());
+}

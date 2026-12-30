@@ -221,6 +221,10 @@ impl Listing {
         self.entries.get(index as usize)
     }
 
+    pub(crate) fn row_of(&self, index: u32) -> Option<usize> {
+        self.rows.iter().position(|&id| id == index)
+    }
+
     pub fn entry_index_at(&self, row: usize) -> Option<u32> {
         self.rows.get(row).copied()
     }

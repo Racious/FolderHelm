@@ -133,7 +133,7 @@ impl Pane {
         self.grid.built_rows.clone()
     }
 
-    fn columns(&self) -> usize {
+    pub(super) fn columns(&self) -> usize {
         self.drawn_layout().map_or(1, |layout| layout.columns)
     }
 
@@ -178,7 +178,7 @@ impl Pane {
             }
             let old = previous.layout;
             let selected = self
-                .selected_row()
+                .focused_row()
                 .filter(|&item| old.shows(item, scrolled, height));
             // 不同檢視的列距可能相同，上方留白仍不同。
             let rearranged =
@@ -223,7 +223,7 @@ impl Pane {
     }
 
     pub(super) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(item) = moved(self.selected_row(), delta, self.listing().row_count()) {
+        if let Some(item) = moved(self.focused_row(), delta, self.listing().row_count()) {
             self.select_row(item);
             cx.notify();
         }
@@ -247,6 +247,7 @@ impl Pane {
             move |_, hitbox, window, _| {
                 window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture
+                        && !pane.read(cx).marquee_active()
                         && event.modifiers.control
                         && hitbox.should_handle_scroll(window)
                     {
@@ -315,8 +316,8 @@ impl Pane {
         let index = self.listing().entry_index_at(item)?;
         let entry = self.listing().entry(index)?;
         let mode = layout.mode;
-        let selected = self.selected == Some(index);
-        let focused = selected && self.list_focus.is_focused(window);
+        let selected = self.is_selected(index);
+        let focused = self.selection.focus == Some(index) && self.list_focus.is_focused(window);
         let place = self.searching().then(|| search::place_label(entry));
         let spoken = window.is_a11y_active().then(|| {
             let mut text = format!("{}，{}", entry.name, entry.type_label());
@@ -336,6 +337,10 @@ impl Pane {
             .justify_center()
             .size(mode.frame())
             .debug_selector(|| format!("icon-{item}"))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|p, _, _, _| p.marquee.blocked = true),
+            )
             .map(|icon| match self.thumbnail(entry, window, cx) {
                 Some(image) => icon.child(thumbnails::draw(image, mode.frame())),
                 None => icon.child(FileIcon::of(entry).draw(mode.icon())),
@@ -344,6 +349,10 @@ impl Pane {
             .min_w_0()
             .max_w_full()
             .debug_selector(|| format!("name-{item}"))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|p, _, _, _| p.marquee.blocked = true),
+            )
             .child(file_name(item, entry, layout, window))
             .when_some(place, |name, place| {
                 name.child(
@@ -366,7 +375,7 @@ impl Pane {
             .aria_selected(selected)
             .aria_position_in_set(item + 1)
             .aria_size_of_set(self.listing().row_count())
-            .when(selected, |cell| cell.aria_active_descendant())
+            .when(focused, |cell| cell.aria_active_descendant())
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -440,7 +449,11 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         // Enter 與空白鍵也會送出點選，但不是點在空白處。
-        if matches!(event, ClickEvent::Mouse(_)) {
+        if !self.marquee.suppress
+            && let ClickEvent::Mouse(e) = event
+            && !e.down.modifiers.control
+            && !e.down.modifiers.shift
+        {
             self.set_selected(None);
             self.pressed = None;
             cx.notify();

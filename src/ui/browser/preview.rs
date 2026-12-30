@@ -330,6 +330,7 @@ impl Pane {
                 && self.preview.blocked.is_none()
                 && window.is_window_active()
                 && event.pressed_button.is_none()
+                && !self.marquee_active()
                 && !self.controls.slider_dragging
                 && self.scrollbar_grab.is_none()
                 && !self.context.is_open()
@@ -412,7 +413,11 @@ impl Browser {
             if let Some(browser) = owner.upgrade() {
                 let pane = browser.read(cx).pane().clone();
                 pane.update(cx, |p, cx| {
-                    if event.keystroke.key == "escape" && p.preview_layout(window).is_some() {
+                    if event.keystroke.key == "escape" && p.marquee_active() {
+                        p.cancel_marquee(cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" && p.preview_layout(window).is_some()
+                    {
                         p.dismiss_preview(cx);
                         cx.stop_propagation();
                     } else {

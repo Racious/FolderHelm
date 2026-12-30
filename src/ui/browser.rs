@@ -4,10 +4,12 @@ mod confirm;
 mod context_menu;
 mod grid;
 mod icons;
+mod marquee;
 mod navigation;
 mod open;
 mod preview;
 mod search;
+mod selection;
 mod tabs;
 mod thumbnails;
 mod view;
@@ -150,9 +152,10 @@ pub struct Pane {
     forward: Vec<Visit>,
     listing: Listing,
     /// 選取項目在 `listing` 中的索引，排序後仍指向同一筆。
-    /// 必定符合目前的篩選；只由 `load`、`set_selected` 與 `drop_hidden_selection` 寫入。
-    selected: Option<u32>,
-    restore_selection: Option<PathBuf>,
+    selection: selection::Selection,
+    multi_label: Option<String>,
+    marquee: marquee::Marquee,
+    restore_selection: Option<selection::Saved>,
     notice: Option<SharedString>,
     places: Entity<Places>,
     path_input: Entity<TextInput>,
@@ -215,6 +218,7 @@ impl Pane {
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.finish_marquee(cx);
                 this.stop_preview(cx)
             }
         })
@@ -222,6 +226,7 @@ impl Pane {
         // 視窗變窄後，仍要看得見目前這一層。
         cx.observe_window_bounds(window, |this, _, cx| {
             this.stop_preview(cx);
+            this.finish_marquee(cx);
             this.show_current_level()
         })
         .detach();
@@ -242,7 +247,9 @@ impl Pane {
             back: Vec::new(),
             forward: Vec::new(),
             listing: Listing::default(),
-            selected: None,
+            selection: Default::default(),
+            multi_label: None,
+            marquee: Default::default(),
             restore_selection: None,
             notice: None,
             places,
@@ -301,7 +308,9 @@ impl Pane {
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
-        self.selected.and_then(|index| self.listing.entry(index))
+        self.selection
+            .single()
+            .and_then(|index| self.listing.entry(index))
     }
 
     /// 選取項目的完整路徑，由原始名稱組成；搜尋結果包含所在的子資料夾。
@@ -338,6 +347,7 @@ impl Pane {
             self.pressed = None;
             self.context.close();
             self.stop_preview(cx);
+            self.finish_marquee(cx);
             self.mode = mode;
             cx.notify();
         }
@@ -345,11 +355,17 @@ impl Pane {
 
     // ---- 載入 ----
 
+    fn save_selection(&mut self) {
+        self.restore_selection
+            .get_or_insert_with(|| selection::Saved::capture(&self.selection, &self.listing));
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         self.cancel_opening(cx);
         self.cancel.cancel();
         self.cancel = CancelToken::default();
-        self.selected = None;
+        self.selection = Default::default();
+        self.multi_label = None;
         self.forget_anchor();
         self.notice = None;
         self.timings = LoadTimings::start();
@@ -422,6 +438,7 @@ impl Pane {
                 if this.listing.apply_view(result) {
                     this.timings.sorted = Some(Instant::now());
                     this.stop_preview(cx);
+                    this.finish_marquee(cx);
                     this.after_sort();
                     cx.notify();
                 }
@@ -437,20 +454,11 @@ impl Pane {
         if !matches!(self.listing.status(), Status::Ready(_)) {
             return;
         }
-        if let Some(path) = self.restore_selection.take() {
-            let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
-            let row = (0..self.listing.row_count()).find(|&row| {
-                self.listing.entry_at(row).is_some_and(|entry| {
-                    path.file_name() == Some(&entry.file_name)
-                        && entry.relative_parent.as_deref() == parent
-                })
-            });
-            if let Some(row) = row {
-                self.select_row(row);
-                return;
-            }
+        if let Some(saved) = self.restore_selection.take() {
+            self.selection = saved.restore(&self.listing);
+            self.update_multi_label();
         }
-        if let Some(row) = self.selected_row() {
+        if let Some(row) = self.focused_row() {
             self.reveal(row);
         }
     }
@@ -465,16 +473,23 @@ impl Pane {
 
     // ---- 選取 ----
 
-    fn selected_row(&self) -> Option<usize> {
-        let selected = self.selected?;
-        (0..self.listing.row_count())
-            .find(|&row| self.listing.entry_index_at(row) == Some(selected))
+    pub fn selection_count(&self) -> usize {
+        self.selection.items.len()
+    }
+    pub fn is_selected(&self, index: u32) -> bool {
+        self.selection.items.contains(&index)
+    }
+    pub fn focused_row(&self) -> Option<usize> {
+        self.listing.row_of(self.selection.focus?)
     }
 
-    /// 使用者在載入中自行選取時，放棄原本要還原的項目。
-    /// 篩選剛改變而畫面仍是舊結果時，選到不符合的列視為沒有選取。
     fn set_selected(&mut self, index: Option<u32>) {
-        self.selected = index.filter(|&index| self.listing.is_visible(index));
+        self.selection.choose(&self.listing, index, false, false);
+        self.selection_changed();
+    }
+
+    fn selection_changed(&mut self) {
+        self.update_multi_label();
         self.restore_selection = None;
         self.notice = None;
         self.pressed = None;
@@ -483,9 +498,11 @@ impl Pane {
     /// 篩選改變時，立即放棄被隱藏的選取與待還原項目，之後清除篩選也不恢復。
     fn drop_hidden_selection(&mut self) {
         let listing = &self.listing;
-        self.selected = self.selected.filter(|&index| listing.is_visible(index));
-        self.restore_selection
-            .take_if(|path| !path.file_name().is_some_and(|name| listing.accepts(name)));
+        self.selection.retain_visible(listing);
+        if let Some(saved) = &mut self.restore_selection {
+            saved.retain_visible(listing);
+        }
+        self.update_multi_label();
     }
 
     pub fn select_row(&mut self, row: usize) {
@@ -503,6 +520,17 @@ impl Pane {
 
     /// 進入選取的資料夾，或要求開啟選取的檔案。
     pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_count() > 1 {
+            self.notice = Some(
+                format!(
+                    "已選取 {} 個項目，請只選取一項再開啟",
+                    self.selection_count()
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -522,6 +550,71 @@ impl Pane {
             return;
         }
         let keystroke = &event.keystroke;
+        let mut mods = keystroke.modifiers;
+        let ctrl = mods.control;
+        let shift = mods.shift;
+        mods.control = false;
+        mods.shift = false;
+        let key = keystroke.key.as_str();
+        if !mods.modified() && !(ctrl && shift) {
+            if ctrl && key == "a" {
+                self.selection.items = (0..self.listing.row_count())
+                    .filter_map(|r| self.listing.entry_index_at(r))
+                    .filter(|&i| self.listing.is_visible(i))
+                    .collect();
+            } else if key == "space" && !shift {
+                cx.stop_propagation();
+                if event.is_held {
+                    return;
+                }
+                let Some(id) = self.selection.focus else {
+                    return;
+                };
+                if !ctrl || !self.selection.items.remove(&id) {
+                    self.selection.items.insert(id);
+                }
+                self.selection.origin = Some(id);
+            } else if ctrl || shift {
+                let count = self.listing.row_count();
+                let columns = self.columns() as isize;
+                let delta = match key {
+                    "left" => -1,
+                    "right" => 1,
+                    "up" => -columns,
+                    "down" => columns,
+                    "pageup" => -columns * self.page_rows(),
+                    "pagedown" => columns * self.page_rows(),
+                    "home" => 0,
+                    "end" => 0,
+                    _ => return,
+                };
+                let row = match key {
+                    "home" => Some(0),
+                    "end" => count.checked_sub(1),
+                    _ => moved(self.focused_row(), delta, count),
+                };
+                let Some(row) = row else { return };
+                let id = self
+                    .listing
+                    .entry_index_at(row)
+                    .filter(|&i| self.listing.is_visible(i));
+                if ctrl {
+                    self.selection.focus = id;
+                } else {
+                    self.selection.choose(&self.listing, id, false, true);
+                }
+                self.reveal(row);
+            } else {
+                return self.enter_key(event, window, cx);
+            }
+            self.selection_changed();
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn enter_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
         if keystroke.key == "enter" && !keystroke.modifiers.modified() {
             cx.stop_propagation();
             if !event.is_held {
@@ -538,9 +631,22 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.list_focus, cx);
+        if self.marquee.suppress {
+            return;
+        }
         // 兩下之間清單可能重排、重新載入或換了排列，兩下都落在同一筆才算開啟。
-        let repeated = self.pressed == Some(index) && self.selected == Some(index);
-        self.set_selected(Some(index));
+        let mods = match event {
+            ClickEvent::Mouse(e) => e.down.modifiers,
+            _ => Default::default(),
+        };
+        let repeated = self.pressed == Some(index) && self.selection.single() == Some(index);
+        self.selection
+            .choose(&self.listing, Some(index), mods.control, mods.shift);
+        self.selection_changed();
+        if mods.modified() {
+            cx.notify();
+            return;
+        }
         match event.click_count() {
             1 => self.pressed = Some(index),
             2 if repeated => self.open_selected(window, cx),
@@ -830,6 +936,7 @@ impl Pane {
                 MouseButton::Right,
                 cx.listener(|pane, event, window, cx| pane.context_at(None, event, window, cx)),
             )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_marquee))
             .on_click(cx.listener(Self::on_blank_click))
             .relative()
             .flex_1()
@@ -848,6 +955,7 @@ impl Pane {
                 .pr(self.mode.padding() + theme::SCROLLBAR_WIDTH),
             )
             .child(self.track_thumbnails(cx))
+            .child(self.marquee_layer(cx))
             .child(
                 div()
                     .id("scrollbar")

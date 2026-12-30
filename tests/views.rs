@@ -1722,3 +1722,416 @@ fn dragging_stays_in_its_own_tab(cx: &mut TestAppContext) {
     let events = vec![pressed_at(blank), moved_to(start, true), released_at(start)];
     assert_eq!(ui.send(events, true), [1, 1, 1]);
 }
+
+impl Ui<'_> {
+    fn picked(&mut self) -> Vec<usize> {
+        self.read(|p| {
+            (0..p.listing().row_count())
+                .filter(|&r| p.is_selected(p.listing().entry_index_at(r).unwrap()))
+                .collect()
+        })
+    }
+    fn modified_click(
+        &mut self,
+        position: Point<Pixels>,
+        control: bool,
+        shift: bool,
+        click_count: usize,
+    ) {
+        self.cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+            click_count,
+            ..Default::default()
+        });
+        self.cx.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn multi_input(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("multi-input", 80, cx);
+    for mode in ViewMode::ALL {
+        ui.keys("home");
+        ui.set_mode(mode);
+        let a = ui.item(0).center();
+        let b = ui.item(2).center();
+        ui.click_at(a);
+        ui.modified_click(b, true, false, 1);
+        assert_eq!(ui.picked(), [0, 2]);
+        assert_eq!(ui.selected(), None);
+        ui.modified_click(a, false, true, 1);
+        assert_eq!(ui.picked(), [0, 1, 2]);
+        ui.modified_click(a, true, false, 1);
+        ui.modified_click(b, true, true, 1);
+        assert_eq!(ui.picked(), [0, 1, 2]);
+        ui.modified_click(b, true, false, 2);
+        ui.modified_click(b, false, true, 2);
+        assert!(ui.launched().is_empty());
+        let n = ui.layout().columns;
+        ui.keys("home shift-down");
+        assert_eq!(ui.picked(), (0..=n).collect::<Vec<_>>());
+        ui.keys("shift-up");
+        assert_eq!(ui.picked(), [0]);
+        let blank = ui.list().origin + point(px(2.), px(6.));
+        for (ctrl, shift) in [(true, false), (false, true)] {
+            ui.modified_click(blank, ctrl, shift, 1);
+            assert_eq!(ui.picked(), [0]);
+        }
+        ui.click_at(blank);
+        assert_eq!(ui.read(Pane::focused_row), None);
+        assert!(ui.picked().is_empty());
+    }
+    ui.keys("home ctrl-right");
+    assert_eq!(ui.picked(), [0]);
+    assert_eq!(ui.read(Pane::focused_row), Some(1));
+    ui.press("space");
+    assert_eq!(ui.picked(), [0, 1]);
+    ui.press("ctrl-space");
+    assert_eq!(ui.picked(), [0]);
+    ui.keys("shift-end");
+    assert_eq!(ui.picked(), (1..80).collect::<Vec<_>>());
+    ui.keys("shift-home");
+    assert_eq!(ui.picked(), [0, 1]);
+    ui.keys("shift-pagedown");
+    assert!(ui.picked().len() > 2);
+    ui.keys("shift-pageup");
+    assert_eq!(ui.picked(), [0, 1]);
+    ui.keys("ctrl-end ctrl-pageup ctrl-pagedown ctrl-home");
+    assert_eq!(ui.picked(), [0, 1]);
+    ui.keys("ctrl-a");
+    assert_eq!(ui.picked().len(), 80);
+    ui.keys("home ctrl-l ctrl-a");
+    assert_eq!(ui.picked(), [0]);
+    ui.keys("escape ctrl-f ctrl-a");
+    assert_eq!(ui.picked(), [0]);
+}
+
+#[gpui::test]
+fn multi_restore(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("multi-restore", 5, cx);
+    ui.keys("home shift-end ctrl-t ctrl-tab");
+    ui.set_mode(ViewMode::List);
+    assert_eq!(ui.picked().len(), 5);
+    ui.pane()
+        .update(ui.cx, |p, cx| p.sort_by(SortColumn::Name, cx));
+    ui.cx.run_until_parked();
+    assert_eq!(ui.picked().len(), 5);
+    fs::remove_file(ui.root.join("001.txt")).unwrap();
+    fs::rename(ui.root.join("002.txt"), ui.root.join("008.txt")).unwrap();
+    fs::write(ui.root.join("009.txt"), []).unwrap();
+    ui.pane().update(ui.cx, |p, cx| {
+        p.reload(cx);
+        p.reload(cx);
+    });
+    ui.cx.run_until_parked();
+    assert_eq!(ui.picked(), [2, 3, 4]);
+    ui.keys("ctrl-f");
+    ui.cx.simulate_input("004");
+    ui.cx.run_until_parked();
+    assert_eq!(ui.selected().as_deref(), Some("004.txt"));
+    ui.keys("escape");
+    assert_eq!(ui.selected().as_deref(), Some("004.txt"));
+    ui.keys("home shift-down ctrl-down");
+    let focused = ui.read(Pane::focused_row).unwrap();
+    ui.keys("alt-up alt-left");
+    assert_eq!(ui.picked(), [focused]);
+}
+
+#[gpui::test]
+fn multi_search_paths(cx: &mut TestAppContext) {
+    let mut ui = open("multi-search", &["a/x.txt", "b/x.txt", "c/x.txt"], cx);
+    ui.click("scope");
+    ui.keys("ctrl-f");
+    ui.cx.simulate_input("x");
+    ui.cx.run_until_parked();
+    ui.keys("enter home shift-down");
+    let paths = |ui: &mut Ui<'_>| {
+        ui.read(|p| {
+            let l = p.listing();
+            (0..l.row_count())
+                .filter(|&r| p.is_selected(l.entry_index_at(r).unwrap()))
+                .map(|r| l.entry_at(r).unwrap().relative_path())
+                .collect::<std::collections::HashSet<_>>()
+        })
+    };
+    let before = paths(&mut ui);
+    assert_eq!(before.len(), 2);
+    ui.keys("f5");
+    assert_eq!(paths(&mut ui), before);
+}
+
+#[gpui::test]
+fn multi_enter(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("multi-enter", 2, cx);
+    ui.keys("ctrl-a");
+    ui.press("enter");
+    assert_eq!(
+        ui.read(|p| p.notice().unwrap().to_string()),
+        "已選取 2 個項目，請只選取一項再開啟"
+    );
+    assert!(ui.launched().is_empty());
+    ui.keys("home");
+    ui.press("enter");
+    assert_eq!(ui.launched(), [PathBuf::from("000.txt")]);
+}
+
+impl Ui<'_> {
+    fn start_frame(&mut self, first: usize, last: usize, control: bool, shift: bool) {
+        let start = point(self.list().left() + px(2.), self.item(first).center().y);
+        let end = self.item(last).center();
+        let mut down = pressed_at(start);
+        if let PlatformInput::MouseDown(ref mut e) = down {
+            e.modifiers.control = control;
+            e.modifiers.shift = shift;
+        }
+        self.send(vec![down, moved_to(end, true)], false);
+        assert!(self.read(Pane::marquee_active));
+    }
+}
+
+#[gpui::test]
+fn frame_modes(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("frames", 40, cx);
+    for mode in ViewMode::ALL {
+        ui.set_mode(mode);
+        ui.keys("home");
+        let n = ui.layout().columns;
+        let a = point(ui.list().left() + px(2.), ui.item(0).center().y);
+        let b = ui.item(n * 2 - 1).center();
+        ui.send(
+            vec![pressed_at(a), moved_to(b, true), released_at(b)],
+            false,
+        );
+        assert_eq!(ui.picked(), (0..n * 2).collect::<Vec<_>>(), "{mode:?}");
+        assert_eq!(ui.read(Pane::focused_row), Some(0));
+        for part in ["name", "icon"] {
+            let p = ui.part(part, 0).unwrap().center();
+            ui.send(vec![pressed_at(p), moved_to(b, true)], false);
+            assert!(!ui.read(Pane::marquee_active), "{mode:?} {part}");
+            ui.send(vec![released_at(b)], false);
+        }
+        if n > 1 {
+            let edge = ui.item(0).right() + px(4.);
+            let gap = point(edge, a.y);
+            let end = point(edge, b.y);
+            ui.send(
+                vec![pressed_at(gap), moved_to(end, true), released_at(end)],
+                true,
+            );
+            assert!(ui.picked().is_empty());
+        }
+    }
+}
+
+#[gpui::test]
+fn frame_scroll(cx: &mut TestAppContext) {
+    let clock = cx.executor().clone();
+    let mut ui = open_numbered("frame-scroll", 120, cx);
+    ui.scroll_to(px(180.));
+    let first = ui.first_visible() + 1;
+    ui.start_frame(first, first + 2, false, false);
+    let b = ui.list();
+    let out = point(b.center().x, b.bottom() + px(300.));
+    ui.send(vec![moved_to(out, true)], true);
+    let initial = ui.scrolled();
+    for _ in 0..12 {
+        clock.advance_clock(std::time::Duration::from_millis(20));
+        ui.cx.run_until_parked();
+    }
+    assert!(ui.scrolled() > initial + px(120.));
+    assert!(ui.first_visible() > first);
+    assert_eq!(ui.picked().first(), Some(&first));
+    let at = ui.scrolled();
+    ui.wheel_at(b.center(), -3., true);
+    assert_eq!(ui.mode(), ViewMode::Details);
+    assert!(ui.scrolled() > at);
+    ui.send(vec![released_at(out)], false);
+    assert!(!ui.read(Pane::marquee_active));
+    let picked = ui.picked();
+    ui.send(vec![moved_to(b.center(), true)], false);
+    assert_eq!(ui.picked(), picked);
+}
+
+#[gpui::test]
+fn frame_changes(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("frame-changes", 50, cx);
+    ui.keys("home shift-down");
+    ui.start_frame(1, 4, true, false);
+    assert_eq!(ui.picked(), [0, 2, 3, 4]);
+    let end = ui.item(2).center();
+    ui.send(vec![moved_to(end, true)], true);
+    assert_eq!(ui.picked(), [0, 2]);
+    ui.keys("escape");
+    assert_eq!(ui.picked(), [0, 1]);
+    ui.send(vec![released_at(end)], false);
+    ui.start_frame(5, 3, false, true);
+    assert_eq!(ui.picked(), [0, 1, 3, 4, 5]);
+    assert_eq!(ui.read(Pane::focused_row), Some(5));
+    ui.send(vec![released_at(end)], true);
+    let row = ui.item(3);
+    for x in [300., 150., 38.] {
+        let a = point(row.right() - px(x), row.center().y);
+        let b = a + point(px(10.), px(0.));
+        ui.send(vec![pressed_at(a), moved_to(b, true)], true);
+        assert!(ui.read(Pane::marquee_active));
+        ui.send(vec![released_at(b)], true);
+        assert_eq!(ui.picked(), [3]);
+    }
+    for keys in ["f5", "ctrl-t ctrl-tab", "ctrl-f a", "ctrl-t ctrl-w"] {
+        ui.start_frame(1, 3, false, false);
+        ui.keys(keys);
+        assert!(!ui.read(Pane::marquee_active));
+        ui.keys("escape");
+    }
+    ui.start_frame(1, 3, false, false);
+    ui.pane()
+        .update(ui.cx, |p, cx| p.sort_by(SortColumn::Name, cx));
+    ui.cx.run_until_parked();
+    assert!(!ui.read(Pane::marquee_active));
+    ui.keys("home");
+    ui.start_frame(1, 3, false, false);
+    ui.resize(1100., 700.);
+    assert!(!ui.read(Pane::marquee_active));
+    ui.start_frame(1, 3, false, false);
+    ui.set_mode(ViewMode::List);
+    assert!(!ui.read(Pane::marquee_active));
+    ui.start_frame(1, 3, false, false);
+    ui.cx
+        .simulate_mouse_down(end, MouseButton::Right, Modifiers::default());
+    assert!(!ui.read(Pane::marquee_active));
+}
+
+#[gpui::test]
+fn frame_question(cx: &mut TestAppContext) {
+    let mut ui = open("frame-question", &["x.exe"], cx);
+    ui.start_frame(0, 0, false, false);
+    let p = ui.pane();
+    ui.cx
+        .update(|w, cx| p.update(cx, |p, cx| p.open_selected(w, cx)));
+    ui.cx.run_until_parked();
+    assert!(ui.read(Pane::question).is_some());
+    assert!(!ui.read(Pane::marquee_active));
+    assert!(ui.launched().is_empty());
+}
+
+#[gpui::test]
+fn frame_controls(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("frame-controls", 3, cx);
+    ui.set_mode(ViewMode::LargeIcons);
+    let a = ui.item(2).center() + point(px(150.), px(0.));
+    let b = a + point(px(8.), px(9.));
+    ui.send(vec![pressed_at(a), moved_to(b, true), released_at(b)], true);
+    assert!(ui.picked().is_empty());
+    let edge = ui.list().top_right() + point(-px(3.), px(5.));
+    ui.send(vec![pressed_at(edge), moved_to(b, true)], true);
+    assert!(!ui.read(Pane::marquee_active));
+    ui.send(vec![released_at(b)], true);
+    ui.set_mode(ViewMode::Details);
+    let pos = ui.item(0).center();
+    ui.send(
+        vec![pressed_at(pos), moved_to(pos + point(px(4.), px(0.)), true)],
+        false,
+    );
+    assert!(!ui.read(Pane::marquee_active));
+    ui.send(vec![released_at(pos)], false);
+    assert_eq!(ui.picked(), [0]);
+    ui.start_frame(0, 2, false, false);
+    ui.cx.deactivate_window();
+    ui.cx.run_until_parked();
+    assert!(!ui.read(Pane::marquee_active));
+    assert_eq!(ui.picked(), [0, 1, 2]);
+}
+
+#[gpui::test]
+fn frame_search_label(cx: &mut TestAppContext) {
+    let mut ui = open("frame-place", &["a/x.txt", "b/x.txt"], cx);
+    ui.click("scope");
+    ui.keys("ctrl-f");
+    ui.cx.simulate_input("x");
+    ui.cx.run_until_parked();
+    let a = ui.part("place", 0).unwrap().center();
+    let b = ui.item(1).center();
+    ui.send(vec![pressed_at(a), moved_to(b, true)], true);
+    assert!(!ui.read(Pane::marquee_active));
+}
+
+#[gpui::test]
+fn frame_close_active_and_top(cx: &mut TestAppContext) {
+    let clock = cx.executor().clone();
+    let mut ui = open_numbered("frame-top", 60, cx);
+    ui.keys("ctrl-t");
+    ui.scroll_to(px(180.));
+    let first = ui.first_visible() + 1;
+    ui.start_frame(first, first + 2, false, false);
+    let top = ui.list().origin + point(px(150.), -px(10.));
+    ui.send(vec![moved_to(top, true)], true);
+    for _ in 0..12 {
+        clock.advance_clock(std::time::Duration::from_millis(20));
+        ui.cx.run_until_parked();
+    }
+    assert_eq!(ui.scrolled(), px(0.));
+    assert_eq!(ui.picked().first(), Some(&0));
+    let old = ui.pane();
+    ui.keys("ctrl-w");
+    assert!(!old.read_with(ui.cx, |p, _| p.marquee_active()));
+    assert!(ui.picked().is_empty());
+}
+
+#[gpui::test]
+fn regression_ctrl_shift_without_origin(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("r2-range", 6, cx);
+    let blank = ui.list().origin + point(px(2.), px(8.));
+    ui.click_at(blank);
+    ui.keys("ctrl-a");
+    assert_eq!(ui.picked(), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(ui.read(Pane::focused_row), None);
+    let target = ui.item(3).center();
+    ui.modified_click(target, true, true, 1);
+    assert_eq!(ui.picked(), [0, 1, 2, 4, 5]);
+    assert_eq!(ui.read(Pane::focused_row), Some(3));
+    ui.keys("ctrl-home shift-end");
+    assert_eq!(ui.picked(), [3, 4, 5]);
+}
+
+fn click_across_sort(ui: &mut Ui<'_>, pos: Point<Pixels>) {
+    ui.keys("home");
+    assert_eq!(ui.picked(), [0]);
+    let names = |ui: &mut Ui<'_>| ui.read(|p| p.listing().names().join(","));
+    let before = names(ui);
+    ui.send(vec![pressed_at(pos)], true);
+    ui.pane()
+        .update(ui.cx, |p, cx| p.sort_by(SortColumn::Size, cx));
+    ui.cx.run_until_parked();
+    assert_eq!(ui.read(|p| p.listing().column()), SortColumn::Size);
+    assert!(ui.read(|p| p.timings().sorted.is_some()));
+    assert_eq!(names(ui), before);
+    ui.send(vec![released_at(pos)], true);
+}
+
+#[gpui::test]
+fn regression_date_click_across_sort(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("r2-date", 6, cx);
+    let row = ui.item(3);
+    click_across_sort(&mut ui, point(row.right() - px(300.), row.center().y));
+    assert_eq!(ui.picked(), [3]);
+}
+
+#[gpui::test]
+fn regression_blank_click_across_sort(cx: &mut TestAppContext) {
+    let mut ui = open_numbered("r2-blank", 6, cx);
+    let blank = ui.list().origin + point(px(2.), px(8.));
+    click_across_sort(&mut ui, blank);
+    assert_eq!(ui.picked(), Vec::<usize>::new());
+}

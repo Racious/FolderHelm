@@ -62,13 +62,13 @@ impl Pane {
             Location::Demo => None,
         };
         self.navigate(Location::Folder(parent), cx);
-        self.restore_selection = child;
+        self.restore_selection = Some(super::selection::Saved::one(child));
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.reread_thumbnails(cx);
-        let visit = self.current_visit(cx);
-        self.show(visit, cx);
+        self.save_selection();
+        self.load(cx);
     }
 
     pub(super) fn parent(&self) -> Option<PathBuf> {
@@ -90,15 +90,17 @@ impl Pane {
 
     /// 載入中尚未還原的選取也要保留，連續重新整理才不會遺失。
     pub(super) fn wanted_selection(&self) -> Option<PathBuf> {
-        self.selected_entry()
+        self.selection
+            .focus
+            .and_then(|i| self.listing.entry(i))
             .map(|entry| entry.relative_path())
-            .or_else(|| self.restore_selection.clone())
+            .or_else(|| self.restore_selection.as_ref()?.focus.clone())
     }
 
     fn show(&mut self, visit: Visit, cx: &mut Context<Self>) {
         let same_place = visit.location == self.location;
         self.location = visit.location;
-        self.restore_selection = visit.selected;
+        self.restore_selection = Some(super::selection::Saved::one(visit.selected));
         if !same_place {
             if visit.search.is_some() {
                 self.change_scope(Scope::Subfolders, cx);
@@ -359,6 +361,6 @@ impl Pane {
             Location::Demo => None,
         };
         self.navigate(Location::Folder(path.to_path_buf()), cx);
-        self.restore_selection = child;
+        self.restore_selection = Some(super::selection::Saved::one(child));
     }
 }

@@ -14,6 +14,7 @@ use gpui::{
 use std::{ffi::OsString, path::PathBuf};
 
 struct Subject {
+    batch: Vec<u32>,
     path: Option<PathBuf>,
     name: Option<OsString>,
     folder: bool,
@@ -39,9 +40,9 @@ impl Command {
             Self::Open => "開啟",
             Self::NewTab => "在新分頁開啟",
             Self::Reveal => "在檔案總管中顯示",
-            Self::CopyPath if target.name.is_none() => "複製目前路徑",
+            Self::CopyPath if target.name.is_none() && target.batch.is_empty() => "複製目前路徑",
             Self::CopyPath => "複製路徑",
-            Self::CopyName if target.folder => "複製名稱",
+            Self::CopyName if target.folder || !target.batch.is_empty() => "複製名稱",
             Self::CopyName => "複製檔名",
             Self::Reload => "重新整理",
             Self::Sort => "排序",
@@ -68,6 +69,7 @@ impl Popup {
         match self.branch {
             Some(Sort) => COLUMNS.map(Column).to_vec(),
             Some(View) => ViewMode::ALL.map(Mode).to_vec(),
+            _ if !self.target.batch.is_empty() => vec![CopyPath, CopyName],
             _ if self.target.name.is_none() => vec![Reload, Sort, View, CopyPath],
             _ if self.target.folder => vec![Open, NewTab, Reveal, CopyPath, CopyName],
             _ => vec![Open, Reveal, CopyPath, CopyName],
@@ -106,17 +108,23 @@ impl Pane {
     }
 
     fn show_context(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_marquee(cx);
         self.stop_preview(cx);
         self.pressed = None;
         self.scrollbar_grab = None;
         self.end_slider_drag(cx);
         let target = match self.selected_entry() {
             Some(e) => Subject {
+                batch: Vec::new(),
                 path: self.selected_path(),
                 name: Some(e.file_name.clone()),
                 folder: e.is_folder(),
             },
             None => Subject {
+                batch: (0..self.listing.row_count())
+                    .filter_map(|r| self.listing.entry_index_at(r))
+                    .filter(|&i| self.is_selected(i))
+                    .collect(),
                 path: match &self.location {
                     Location::Folder(p) => Some(p.clone()),
                     Location::Demo => None,
@@ -147,8 +155,13 @@ impl Pane {
         if matches!(self.opening, Opening::Asking(_)) {
             return;
         }
-        self.set_selected(index);
-        if self.selected == index {
+        if index.is_some_and(|id| self.is_selected(id)) {
+            self.selection.focus = index;
+            self.selection_changed();
+        } else {
+            self.set_selected(index);
+        }
+        if self.selection.focus == index {
             self.show_context(event.position, window, cx);
         }
     }
@@ -173,7 +186,7 @@ impl Pane {
         let handle = self.scroll.0.borrow().base_handle.clone();
         let bounds = handle.bounds();
         let mut at = bounds.origin + point(px(12.), px(12.));
-        if let (Some(item), Some(layout)) = (self.selected_row(), self.drawn_layout()) {
+        if let (Some(item), Some(layout)) = (self.focused_row(), self.drawn_layout()) {
             self.reveal(item);
             let col = layout.position(item).1;
             at.x += self.mode.padding() + (layout.cell.width + layout.column_gap()) * col as f32;
@@ -269,10 +282,36 @@ impl Pane {
         }
         let menu = self.context.popup.take().unwrap();
         self.dismiss_context(window, cx);
-        let Subject { path, name, folder } = menu.target;
+        let Subject {
+            batch,
+            path,
+            name,
+            folder,
+        } = menu.target;
         match action {
             Command::CopyName | Command::CopyPath => {
-                let text = if action == Command::CopyName {
+                let mut joined = String::new();
+                let text = if !batch.is_empty() {
+                    batch
+                        .iter()
+                        .try_for_each(|&id| {
+                            let entry = self.listing.entry(id)?;
+                            let full;
+                            let line = if action == Command::CopyName {
+                                entry.file_name.to_str()?
+                            } else {
+                                full = path.as_ref()?.join(entry.relative_path());
+                                let raw = full.to_str()?;
+                                raw.strip_prefix(r"\\?\").unwrap_or(raw)
+                            };
+                            if !joined.is_empty() {
+                                joined.push_str("\r\n");
+                            }
+                            joined.push_str(line);
+                            Some(())
+                        })
+                        .map(|_| joined.as_str())
+                } else if action == Command::CopyName {
                     name.as_deref().and_then(|s| s.to_str())
                 } else {
                     path.as_deref()
@@ -508,12 +547,65 @@ fn menu_loading_root_and_restricted(cx: &mut gpui::TestAppContext) {
             p.invoke_context(Command::CopyPath, w, cx);
             assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), r"C:\");
             let file = Subject {
+                batch: Vec::new(),
                 path: Some(r"C:\a.txt".into()),
                 name: Some("a.txt".into()),
                 folder: false,
             };
             assert!(!p.enabled(Command::Open, &file));
             assert!(!p.enabled(Command::Reveal, &file));
+        })
+    });
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn multi_selection_cost_and_root(cx: &mut gpui::TestAppContext) {
+    use gpui::Keystroke;
+    use std::time::{Duration, Instant};
+    cx.executor().allow_parking();
+    cx.update(crate::ui::init);
+    let (browser, cx) = cx.add_window_view(|w, cx| super::Browser::new(Location::Demo, w, cx));
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    let pane = browser.read_with(cx, |b, _| b.pane().clone());
+    cx.update(|w, cx| {
+        pane.update(cx, |p, cx| {
+            assert_eq!(p.listing.row_count(), 100_000);
+            for key in ["ctrl-a", "shift-end", "menu"] {
+                if key == "shift-end" {
+                    p.select_row(0);
+                }
+                let event = KeyDownEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                let start = Instant::now();
+                p.on_list_key(&event, w, cx);
+                let elapsed = start.elapsed();
+                println!("{key}: {elapsed:?}");
+                if !cfg!(debug_assertions) {
+                    assert!(elapsed <= Duration::from_millis(100));
+                }
+                assert_eq!(p.selection_count(), 100_000);
+            }
+            let popup = p.context.popup.as_ref().unwrap();
+            assert_eq!(popup.target.batch.len(), 100_000);
+            assert!(popup.commands() == [Command::CopyPath, Command::CopyName]);
+            p.context.close();
+            p.location = Location::Folder(r"\\?\C:\".into());
+            p.select_row(0);
+            let second = p.listing.entry_index_at(1);
+            p.selection.choose(&p.listing, second, true, false);
+            p.selection_changed();
+            let expected = (0..2)
+                .map(|r| format!(r"C:\{}", p.listing.entry_at(r).unwrap().name))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            p.show_context(point(px(10.), px(10.)), w, cx);
+            p.invoke_context(Command::CopyPath, w, cx);
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
         })
     });
 }

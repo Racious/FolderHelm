@@ -399,8 +399,40 @@ impl Pane {
 
     // ---- 底列 ----
 
+    pub(super) fn update_multi_label(&mut self) {
+        let n = self.selection_count();
+        self.multi_label = (n > 1).then(|| {
+            let mut folders = 0;
+            let mut bytes = 0u64;
+            for &id in &self.selection.items {
+                let e = self.listing.entry(id).unwrap();
+                if e.is_folder() {
+                    folders += 1;
+                } else {
+                    bytes = bytes.saturating_add(e.size.unwrap_or_default());
+                }
+            }
+            let files = n - folders;
+            let mut parts = Vec::new();
+            if folders > 0 {
+                parts.push(format!("{folders} 個資料夾"));
+            }
+            if files > 0 {
+                parts.push(format!("{files} 個檔案"));
+            }
+            let mut text = format!("已選取 {n} 個項目（{}）", parts.join("、"));
+            if files > 0 {
+                text.push_str(&format!("　檔案共 {}", crate::entry::format_size(bytes)));
+            }
+            text
+        });
+    }
+
     /// 選取項目的完整名稱、類型與大小；搜尋結果連同所在的資料夾。
     pub fn selection_label(&self) -> Option<String> {
+        if let Some(label) = &self.multi_label {
+            return Some(label.clone());
+        }
         let entry = self.selected_entry()?;
         let mut text = entry.relative_path().to_string_lossy().into_owned();
         for detail in [entry.type_label(), entry.size_label()] {
@@ -451,7 +483,11 @@ impl Pane {
                             .id("selection")
                             .debug_selector(|| "selection".into())
                             .role(Role::Status)
-                            .aria_label(format!("已選取：{text}"))
+                            .aria_label(if self.multi_label.is_some() {
+                                text.to_string()
+                            } else {
+                                format!("已選取：{text}")
+                            })
                             .truncate()
                             .child(text.clone())
                             .tooltip(move |_, cx: &mut App| -> AnyView {

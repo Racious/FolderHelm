@@ -106,7 +106,7 @@ impl Pane {
     fn refresh_results(&mut self, was_searching: bool, cx: &mut Context<Self>) {
         self.scroll_to_top();
         if was_searching || self.searching() {
-            self.restore_selection = self.wanted_selection();
+            self.save_selection();
             self.load(cx);
         } else {
             self.sort(cx);
