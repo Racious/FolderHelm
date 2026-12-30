@@ -50,9 +50,25 @@ jobs:
       - name: 編譯檢查
         run: cargo check --locked
         timeout-minutes: 45
+      # 輸出寫入檔案，下一步才能把失敗的測試列成註記。結束代碼仍由 cargo 決定。
       - name: Rust 測試與跨語言驗簽
-        run: cargo test --locked
+        shell: cmd
+        run: cargo test --locked > "%RUNNER_TEMP%\rust-test.log" 2>&1
         timeout-minutes: 60
+      - name: 顯示測試結果
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'rust-test.log'
+          if (-not (Test-Path $log)) { return }
+          $lines = @(Get-Content $log -Encoding utf8)
+          $lines
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -notmatch "panicked at") { continue }
+            $end = [Math]::Min($i + 4, $lines.Count - 1)
+            $text = ($lines[$i..$end] -join "%0A")
+            Write-Output "::error title=測試失敗::$text"
+          }
       - name: 除錯建置
         run: cargo build --locked
         timeout-minutes: 45
