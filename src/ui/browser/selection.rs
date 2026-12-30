@@ -139,6 +139,17 @@ impl Saved {
         }
     }
 
+    pub fn focus_only(focus: Option<PathBuf>) -> Self {
+        Self {
+            focus,
+            ..Self::default()
+        }
+    }
+    pub fn many(paths: Vec<PathBuf>) -> Self {
+        let mut saved = Self::one(paths.first().cloned());
+        saved.items = paths.into_iter().collect();
+        saved
+    }
     pub fn capture(s: &Selection, l: &Listing) -> Self {
         let path = |i| l.entry(i).map(|e| e.relative_path());
         Self {

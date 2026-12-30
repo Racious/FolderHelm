@@ -117,7 +117,10 @@ impl Browser {
         let places = self.places.clone();
         let opener = self.opener.clone();
         let pane = cx.new(|cx| Pane::new(location, places, opener, window, cx));
-        pane.update(cx, |p, _| p.edit.enabled = self.files.ops.is_some());
+        pane.update(cx, |p, _| {
+            p.edit.enabled = self.files.ops.is_some();
+            p.edit.can_trash = self.files.recycler.is_some();
+        });
         cx.subscribe(&pane, Self::request).detach();
         cx.subscribe_in(
             &pane,

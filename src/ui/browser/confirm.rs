@@ -88,7 +88,8 @@ impl Pane {
 
     /// 詢問因重新整理等操作消失後，把焦點還給清單，否則按鍵不再有作用。
     pub(super) fn restore_list_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.edit.asking
+        if self.edit.trash_question.is_none()
+            && !self.edit.asking
             && !matches!(self.opening, Opening::Asking(_))
             && self.confirm_focus.contains(window)
         {
@@ -97,30 +98,39 @@ impl Pane {
     }
 
     pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (id, title, approve, explanation, [name, place, kind]) = if self.edit.asking {
-            let old = &self.edit.current.as_ref()?.item.path;
-            (
-                None,
-                "確定要變更副檔名嗎？",
-                "變更副檔名",
-                Some("變更後，原本的程式可能無法開啟檔案。"),
-                [
-                    visible(old.file_name()?),
-                    visible(old.parent()?.as_os_str()),
-                    visible(OsStr::new(self.edit.input.read(cx).text().as_str())),
-                ],
-            )
-        } else if let Opening::Asking(question) = &self.opening {
-            (
-                Some(question.id),
-                "要開啟這個檔案嗎？",
-                "仍要開啟",
-                question.target.risk().map(|risk| risk.explanation()),
-                self.question()?,
-            )
-        } else {
-            return None;
-        };
+        let (id, title, approve, explanation, [name, place, kind]) =
+            if let Some(items) = &self.edit.trash_question {
+                (
+                    None,
+                    "要移到資源回收筒嗎？",
+                    "移到資源回收筒",
+                    None,
+                    super::trash::details(items),
+                )
+            } else if self.edit.asking {
+                let old = &self.edit.current.as_ref()?.item.path;
+                (
+                    None,
+                    "確定要變更副檔名嗎？",
+                    "變更副檔名",
+                    Some("變更後，原本的程式可能無法開啟檔案。"),
+                    [
+                        visible(old.file_name()?),
+                        visible(old.parent()?.as_os_str()),
+                        visible(OsStr::new(self.edit.input.read(cx).text().as_str())),
+                    ],
+                )
+            } else if let Opening::Asking(question) = &self.opening {
+                (
+                    Some(question.id),
+                    "要開啟這個檔案嗎？",
+                    "仍要開啟",
+                    question.target.risk().map(|risk| risk.explanation()),
+                    self.question()?,
+                )
+            } else {
+                return None;
+            };
         let dialog = div()
             .id("open-confirm")
             .debug_selector(|| "open-confirm".into())
@@ -182,7 +192,13 @@ impl Pane {
                     .child(detail("open-place", "位置", place))
                     .child(detail(
                         "open-kind",
-                        if id.is_none() { "改為" } else { "類型" },
+                        if self.edit.trash_question.is_some() {
+                            "數量"
+                        } else if id.is_none() {
+                            "改為"
+                        } else {
+                            "類型"
+                        },
                         kind,
                     )),
             )
@@ -201,6 +217,9 @@ impl Pane {
                                 if event.click_count() == 1 {
                                     if let Some(id) = id {
                                         this.approve(id, cx)
+                                    } else if let Some(items) = this.edit.trash_question.take() {
+                                        cx.emit(super::operations::Request::Trash(items));
+                                        cx.notify()
                                     } else if this.edit.asking {
                                         this.submit_name(false, true, cx)
                                     }

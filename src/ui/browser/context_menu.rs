@@ -27,6 +27,7 @@ enum Command {
     Reveal,
     Create,
     Rename,
+    Trash,
     CopyPath,
     CopyName,
     Reload,
@@ -41,6 +42,7 @@ impl Command {
         match self {
             Self::Open => "開啟",
             Self::NewTab => "在新分頁開啟",
+            Self::Trash => "移到資源回收筒",
             Self::Rename => "重新命名",
             Self::Create => "新增資料夾",
             Self::Reveal => "在檔案總管中顯示",
@@ -61,6 +63,7 @@ impl Command {
 }
 
 struct Popup {
+    trash: bool,
     writable: bool,
     target: Subject,
     at: Point<Pixels>,
@@ -71,7 +74,7 @@ struct Popup {
 impl Popup {
     fn commands(&self) -> Vec<Command> {
         use Command::*;
-        match self.branch {
+        let mut commands = match self.branch {
             Some(Sort) => COLUMNS.map(Column).to_vec(),
             Some(View) => ViewMode::ALL.map(Mode).to_vec(),
             _ if !self.target.batch.is_empty() => vec![CopyPath, CopyName],
@@ -85,13 +88,17 @@ impl Popup {
             _ if self.target.name.is_none() => vec![Reload, Sort, View, CopyPath],
             _ if self.target.folder => vec![Open, NewTab, Reveal, CopyPath, CopyName],
             _ => vec![Open, Reveal, CopyPath, CopyName],
+        };
+        if self.trash && self.branch.is_none() {
+            commands.push(Trash)
         }
+        commands
     }
 }
 
 pub(super) struct ContextMenu {
     popup: Option<Popup>,
-    focus: [FocusHandle; 6],
+    focus: [FocusHandle; 7],
 }
 
 impl ContextMenu {
@@ -146,6 +153,9 @@ impl Pane {
             },
         };
         self.context.popup = Some(Popup {
+            trash: self.edit.can_trash
+                && self.edit.enabled
+                && (target.name.is_some() || !target.batch.is_empty()),
             writable: self.edit.enabled
                 && target.path.is_some()
                 && match &target.name {
@@ -343,6 +353,7 @@ impl Pane {
                     self.notice = Some("名稱含無法以 Unicode 表示的字元，無法複製".into());
                 }
             }
+            Command::Trash => self.delete_selected(cx),
             Command::Create => self.create_folder(cx),
             Command::Rename => {
                 if path == self.selected_path() {

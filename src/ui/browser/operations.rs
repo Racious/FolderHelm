@@ -2,7 +2,9 @@
 use super::{Browser, Opening, Pane, selection};
 use crate::{
     cli::Location,
-    file_ops::{Action, Change, Error, FileOps, History, Item, validate},
+    file_ops::{
+        Action, Batch, Change, Error, FileOps, History, Item, Prepared, Recycler, validate,
+    },
     ui::text_input::{TextInput, TextInputEvent},
 };
 use gpui::{Context, Entity, EventEmitter, Focusable, KeyDownEvent, Window, prelude::*};
@@ -13,6 +15,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Files {
+    pub recycler: Option<Arc<dyn Recycler>>,
     pub ops: Option<Arc<dyn FileOps>>,
     history: History,
     busy: bool,
@@ -25,6 +28,8 @@ pub(super) struct Edit {
 }
 
 pub(super) struct Editor {
+    pub can_trash: bool,
+    pub trash_question: Option<Vec<Prepared>>,
     pub enabled: bool,
     pub input: Entity<TextInput>,
     pub current: Option<Edit>,
@@ -40,6 +45,8 @@ impl Editor {
         let input = cx.new(|cx| TextInput::new("重新命名", "輸入新名稱", cx).compact());
         cx.subscribe_in(&input, window, Pane::on_name).detach();
         Self {
+            can_trash: false,
+            trash_question: None,
             enabled: false,
             input,
             current: None,
@@ -52,6 +59,7 @@ impl Editor {
     }
     pub fn cancel(&mut self) {
         self.epoch += 1;
+        self.trash_question = None;
         self.current = None;
         self.created = None;
         self.focus = false;
@@ -63,6 +71,8 @@ impl Editor {
 #[derive(Clone)]
 pub(super) enum Request {
     Inspect(PathBuf, bool),
+    Prepare(Vec<(PathBuf, bool)>),
+    Trash(Vec<Prepared>),
     Run(Action),
 }
 impl EventEmitter<Request> for Pane {}
@@ -105,6 +115,17 @@ impl Pane {
         let (ctrl, shift) = (mods.control, mods.shift);
         mods.control = false;
         mods.shift = false;
+        if k.key == "delete" && self.edit.can_trash && !ctrl && !mods.modified() {
+            if !event.is_held {
+                if shift {
+                    self.message("不提供永久刪除。", cx)
+                } else {
+                    self.delete_selected(cx)
+                }
+            }
+            cx.stop_propagation();
+            return true;
+        }
         if mods.modified() || !ctrl {
             return false;
         }
@@ -191,7 +212,7 @@ impl Pane {
         }
         let focus = self.edit.input.focus_handle(cx);
         if std::mem::take(&mut self.edit.focus) {
-            if self.edit.asking {
+            if self.edit.asking || self.edit.trash_question.is_some() {
                 window.focus(&self.confirm_focus.cancel, cx)
             } else {
                 window.focus(&focus, cx)
@@ -220,7 +241,9 @@ impl Pane {
     }
 
     pub(super) fn dismiss_question(&mut self, cx: &mut Context<Self>) {
-        if self.edit.asking {
+        if self.edit.trash_question.take().is_some() {
+            cx.notify()
+        } else if self.edit.asking {
             self.edit.asking = false;
             self.edit.focus = true;
             cx.notify()
@@ -332,7 +355,7 @@ impl Pane {
 }
 
 // Windows 手輸路徑可能與列舉時大小寫不同。逐層比對，避免 foo 誤中 foo2。
-fn relative<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+pub(super) fn relative<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
     let mut parts = path.components();
     for parent in root.components() {
         let part = parts.next()?;
@@ -357,9 +380,11 @@ fn redirect(path: &mut PathBuf, before: &Item, after: &Item) -> bool {
 enum Outcome {
     Inspected(Item),
     Applied(Change),
+    Prepared(Vec<Prepared>),
+    Batch(Batch),
 }
 
-fn failure_name(path: &Path) -> String {
+pub(super) fn failure_name(path: &Path) -> String {
     use std::path::{Component, Prefix};
     if let Some(name) = path.file_name() {
         return crate::open::visible(name);
@@ -419,6 +444,12 @@ impl Browser {
         tab
     }
 
+    pub(crate) fn set_recycler(&mut self, bin: Arc<dyn Recycler>, cx: &mut Context<Self>) {
+        for pane in self.panes() {
+            pane.update(cx, |p, _| p.edit.can_trash = true)
+        }
+        self.files.recycler = Some(bin)
+    }
     pub fn set_file_ops(&mut self, ops: Arc<dyn FileOps>, cx: &mut Context<Self>) {
         for pane in self.panes() {
             pane.update(cx, |p, cx| {
@@ -446,12 +477,46 @@ impl Browser {
 
         let epoch = source.read(cx).edit.epoch;
         let location = source.read(cx).location.clone();
-        let request = request.clone();
+        let mut request = request.clone();
+        let bin = self.files.recycler.clone();
+        let progress = match &request {
+            Request::Prepare(v) => Some(("檢查", v.len())),
+            Request::Trash(v) => Some(("移到資源回收筒", v.len())),
+            Request::Run(Action::Undo) => {
+                self.files.history.trash_count(false).map(|n| ("還原", n))
+            }
+            Request::Run(Action::Redo) => self
+                .files
+                .history
+                .trash_count(true)
+                .map(|n| ("重新移到資源回收筒", n)),
+            _ => None,
+        };
+        if let Some((verb, n)) = progress {
+            source.update(cx, |p, cx| {
+                p.message(format!("正在{verb}，共 {n} 個項目…"), cx)
+            });
+        }
         let mut history = std::mem::take(&mut self.files.history);
         cx.spawn(async move |owner, cx| {
             let (history, request, outcome) = cx
                 .background_spawn(async move {
-                    let result = match &request {
+                    let result = match &mut request {
+                        Request::Prepare(paths) => Ok(Outcome::Prepared(super::trash::prepare(
+                            bin.as_deref().unwrap(),
+                            std::mem::take(paths),
+                        ))),
+                        Request::Trash(items) => Ok(Outcome::Batch(
+                            history.trash(bin.as_deref().unwrap(), std::mem::take(items)),
+                        )),
+                        Request::Run(action) if progress.is_some() => Ok(Outcome::Batch(
+                            history
+                                .replay_trash(
+                                    bin.as_deref().unwrap(),
+                                    matches!(action, Action::Redo),
+                                )
+                                .unwrap(),
+                        )),
                         Request::Inspect(path, folder) => ops
                             .inspect(path, *folder)
                             .map(Outcome::Inspected)
@@ -472,6 +537,46 @@ impl Browser {
                     browser.files.busy = false;
                     browser.files.history = history;
                     match outcome {
+                        Ok(Outcome::Prepared(items)) => source.update(cx, |p, cx| {
+                            if p.edit.epoch != epoch
+                                || browser.pane() != &source
+                                || p.context.is_open()
+                                || p.marquee_active()
+                                || !matches!(p.opening, Opening::Idle)
+                            {
+                                if p.notice().is_some_and(|s| s.starts_with("正在檢查")) {
+                                    p.notice = None;
+                                    cx.notify()
+                                }
+                                return;
+                            }
+                            p.notice = None;
+                            if items.len() > 1 || items.iter().flatten().any(|i| i.folder) {
+                                p.edit.trash_question = Some(items);
+                                p.edit.focus = true;
+                                cx.notify()
+                            } else {
+                                cx.emit(Request::Trash(items))
+                            }
+                        }),
+                        Ok(Outcome::Batch(batch)) => {
+                            let recipient = browser
+                                .panes()
+                                .find(|p| *p == &source)
+                                .unwrap_or(browser.pane());
+                            for pane in browser.panes() {
+                                pane.update(cx, |p, cx| {
+                                    p.trash_changed(
+                                        &batch,
+                                        pane == &source && p.location == location,
+                                        cx,
+                                    );
+                                    if pane == recipient {
+                                        p.message(super::trash::describe(&batch), cx)
+                                    }
+                                });
+                            }
+                        }
                         Ok(Outcome::Inspected(item)) => source.update(cx, |p, cx| {
                             if p.edit.epoch == epoch {
                                 p.begin_name(item, false, cx)

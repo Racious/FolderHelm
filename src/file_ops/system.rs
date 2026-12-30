@@ -31,6 +31,9 @@ use windows::Win32::{
     },
 };
 
+mod recycle;
+pub(crate) use recycle::{Receipt, Recycler, system_recycler};
+
 pub struct Local;
 
 impl From<io::Error> for Error {

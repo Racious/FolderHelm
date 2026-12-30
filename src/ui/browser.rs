@@ -13,6 +13,7 @@ mod search;
 mod selection;
 mod tabs;
 mod thumbnails;
+mod trash;
 mod view;
 mod view_controls;
 
@@ -157,6 +158,9 @@ pub struct Pane {
     multi_label: Option<String>,
     marquee: marquee::Marquee,
     restore_selection: Option<selection::Saved>,
+    restore_offset: Option<gpui::Point<gpui::Pixels>>,
+    #[cfg(test)]
+    pub(crate) loads: usize,
     notice: Option<SharedString>,
     places: Entity<Places>,
     path_input: Entity<TextInput>,
@@ -253,6 +257,9 @@ impl Pane {
             multi_label: None,
             marquee: Default::default(),
             restore_selection: None,
+            restore_offset: None,
+            #[cfg(test)]
+            loads: 0,
             notice: None,
             places,
             path_input,
@@ -366,6 +373,11 @@ impl Pane {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.cancel_opening(cx);
+        self.restore_offset = None;
+        #[cfg(test)]
+        {
+            self.loads += 1;
+        }
         self.cancel.cancel();
         self.cancel = CancelToken::default();
         self.selection = Default::default();
@@ -462,7 +474,9 @@ impl Pane {
             self.selection = saved.restore(&self.listing);
             self.update_multi_label();
         }
-        if let Some(row) = self.focused_row() {
+        if let Some(offset) = self.restore_offset.take() {
+            self.scroll.0.borrow().base_handle.set_offset(offset)
+        } else if let Some(row) = self.focused_row() {
             self.reveal(row);
         }
     }

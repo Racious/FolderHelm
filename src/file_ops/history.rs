@@ -1,4 +1,4 @@
-use super::{Error, FileOps, Item, Key, create_folder};
+use super::{Error, FileOps, Item, Key, Receipt, Recycler, create_folder};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -20,17 +20,36 @@ pub struct Change {
     pub after: Option<Item>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Failure {
     pub path: PathBuf,
     pub reason: Error,
     pub discarded: bool,
 }
 
+pub(crate) type Prepared = Result<Item, Failure>;
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub restoring: bool,
+    pub redo: bool,
+    pub moved: Vec<Item>,
+    pub failures: Vec<Failure>,
+    pub uncertain: Option<Item>,
+    pub skipped: usize,
+}
+enum Entry {
+    Stored(Receipt),
+    Ready(Item),
+}
+enum Record {
+    Edit(Change),
+    Trash(u64, Vec<Entry>),
+}
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Vec<Change>>,
-    redo: Vec<Vec<Change>>,
+    undo: Vec<Record>,
+    redo: Vec<Record>,
+    next: u64,
 }
 
 impl History {
@@ -42,10 +61,28 @@ impl History {
         if old == new {
             return;
         }
-        for change in self.undo.iter_mut().chain(&mut self.redo).flatten() {
-            for item in change.before.iter_mut().chain(&mut change.after) {
-                if item.key == old {
-                    item.key = new;
+        let replace = |item: &mut Item| {
+            if item.key == old {
+                item.key = new
+            }
+        };
+        for record in self.undo.iter_mut().chain(&mut self.redo) {
+            match record {
+                Record::Edit(change) => change
+                    .before
+                    .iter_mut()
+                    .chain(&mut change.after)
+                    .for_each(replace),
+                Record::Trash(_, items) => {
+                    for entry in items {
+                        match entry {
+                            Entry::Ready(item) => replace(item),
+                            Entry::Stored(receipt) => {
+                                replace(&mut receipt.original);
+                                replace(&mut receipt.recycled)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -88,7 +125,7 @@ impl History {
                     after: Some(renamed),
                 };
                 if initial
-                    && let Some([created]) = self.undo.last_mut().map(Vec::as_mut_slice)
+                    && let Some(Record::Edit(created)) = self.undo.last_mut()
                     && created.before.is_none()
                     && created.after == change.before
                 {
@@ -104,12 +141,19 @@ impl History {
         if self.undo.len() == 50 {
             self.undo.remove(0);
         }
-        self.undo.push(vec![change.clone()]);
+        self.undo.push(Record::Edit(change.clone()));
         Ok(change)
     }
 
     fn replay(&mut self, ops: &dyn FileOps, redo: bool) -> Result<Change, Failure> {
         let source = if redo { &mut self.redo } else { &mut self.undo };
+        if matches!(source.last(), Some(Record::Trash(..))) {
+            return Err(Failure {
+                path: PathBuf::new(),
+                reason: Error::Invalid("需要資源回收筒服務"),
+                discarded: false,
+            });
+        }
         let Some(mut record) = source.pop() else {
             return Err(Failure {
                 path: PathBuf::new(),
@@ -121,8 +165,9 @@ impl History {
                 discarded: false,
             });
         };
-        // A 單每筆只有一項，紀錄仍以整組為單位移動。
-        let original = &mut record[0];
+        let Record::Edit(original) = &mut record else {
+            unreachable!()
+        };
         let (from, to) = if redo {
             (&original.before, &original.after)
         } else {
@@ -175,5 +220,142 @@ impl History {
             self.update_key(old, item.key);
         }
         Ok(change)
+    }
+}
+
+impl History {
+    pub(crate) fn trash_count(&self, redo: bool) -> Option<usize> {
+        match if redo {
+            self.redo.last()
+        } else {
+            self.undo.last()
+        } {
+            Some(Record::Trash(_, items)) => Some(items.len()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn trash(&mut self, bin: &dyn Recycler, items: Vec<Prepared>) -> Batch {
+        self.next += 1;
+        self.transfer(
+            bin,
+            self.next,
+            items.into_iter().map(|p| p.map(Entry::Ready)).collect(),
+            None,
+        )
+    }
+
+    pub(crate) fn replay_trash(&mut self, bin: &dyn Recycler, redo: bool) -> Option<Batch> {
+        self.trash_count(redo)?;
+        let source = if redo { &mut self.redo } else { &mut self.undo };
+        let Record::Trash(id, items) = source.pop()? else {
+            unreachable!()
+        };
+        Some(self.transfer(bin, id, items.into_iter().map(Ok).collect(), Some(redo)))
+    }
+
+    // 同一批部分成功後可能分在兩端。重試成功時併回原批，不消耗額外的復原次數。
+    fn put(stack: &mut Vec<Record>, id: u64, entries: Vec<Entry>) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(Record::Trash(last, items)) = stack.last_mut()
+            && *last == id
+        {
+            items.extend(entries);
+        } else {
+            if stack.len() == 50 {
+                stack.remove(0);
+            }
+            stack.push(Record::Trash(id, entries));
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        bin: &dyn Recycler,
+        id: u64,
+        items: Vec<Result<Entry, Failure>>,
+        replay: Option<bool>,
+    ) -> Batch {
+        let mut report = Batch {
+            restoring: replay == Some(false),
+            redo: replay == Some(true),
+            ..Default::default()
+        };
+        let mut completed = Vec::new();
+        let mut retry = Vec::new();
+        let mut keys = Vec::new();
+        for item in items {
+            if report.uncertain.is_some() {
+                report.skipped += 1;
+                if replay.is_some()
+                    && let Ok(entry) = item
+                {
+                    retry.push(entry)
+                }
+                continue;
+            }
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(e) => {
+                    report.failures.push(e);
+                    continue;
+                }
+            };
+            let (original, outcome) = match &entry {
+                Entry::Stored(r) => (&r.original, bin.restore(r).map(Entry::Ready)),
+                Entry::Ready(item) => (item, bin.recycle(item).map(Entry::Stored)),
+            };
+            match outcome {
+                Ok(next) => {
+                    let (shown, key) = match &next {
+                        Entry::Stored(r) => (original.clone(), r.recycled.key),
+                        Entry::Ready(restored) => (restored.clone(), restored.key),
+                    };
+                    keys.push((original.key, key));
+                    if let Entry::Stored(r) = &entry {
+                        keys.push((r.recycled.key, key))
+                    }
+                    report.moved.push(shown);
+                    completed.push(next)
+                }
+                Err(Error::UnverifiedMove) => report.uncertain = Some(original.clone()),
+                Err(reason) => {
+                    let discarded =
+                        replay.is_some() && matches!(reason, Error::Missing | Error::Changed);
+                    let reason = if report.restoring && discarded {
+                        Error::Invalid("找不到原本的回收項目，可能已被還原、替換或清除")
+                    } else {
+                        reason
+                    };
+                    report.failures.push(Failure {
+                        path: original.path.clone(),
+                        reason,
+                        discarded,
+                    });
+                    if replay.is_some() && !discarded {
+                        retry.push(entry)
+                    }
+                }
+            }
+        }
+        if !completed.is_empty() || report.uncertain.is_some() {
+            bin.notify()
+        }
+        if replay.is_none() && !completed.is_empty() {
+            self.redo.clear()
+        }
+        let (from, to) = if report.restoring {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        Self::put(from, id, retry);
+        Self::put(to, id, completed);
+        for (old, new) in keys {
+            self.update_key(old, new)
+        }
+        report
     }
 }
