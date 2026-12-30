@@ -60,10 +60,22 @@ pub struct Browser {
     /// 預設為 `None`，不能開啟檔案；只有一般瀏覽才接上系統。
     opener: Option<Arc<dyn Opener>>,
     pub(super) textures: Textures,
+    _preview_keys: gpui::Subscription,
+    window_hovered: Box<dyn Fn(&Window) -> bool>,
 }
 
 impl Browser {
     pub fn new(location: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_window_hover(location, window, cx, Window::is_window_hovered)
+    }
+
+    /// GPUI 測試視窗沒有提供切換游標是否在視窗內的介面。
+    pub fn new_with_window_hover(
+        location: Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        window_hovered: impl Fn(&Window) -> bool + 'static,
+    ) -> Self {
         let places = cx.new(|_| Places::default());
         cx.observe(&places, |_, _, cx| cx.notify()).detach();
         let loading = places.downgrade();
@@ -89,6 +101,8 @@ impl Browser {
             updater: None,
             opener: None,
             textures: Textures::default(),
+            _preview_keys: Self::preview_keys(window, cx),
+            window_hovered: Box::new(window_hovered),
         };
         this.open_tab(location, window, cx);
         this
@@ -369,11 +383,18 @@ impl Focusable for Browser {
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Windows 的 WM_MOUSELEAVE 會更新 hovered 並要求重繪，沒有 MouseExitEvent。
+        if !(self.window_hovered)(window) {
+            self.pane().update(cx, Pane::leave_preview_window);
+        }
         let strip = self.render_strip(window, cx).into_any_element();
         self.reveal_active = false;
         // 焦點所在的元件消失時，按鍵只會送到最外層，因此共用操作都在這裡接收。
         div()
             .key_context("Browser")
+            .on_modifiers_changed(
+                cx.listener(|this, _, _, cx| this.pane().update(cx, Pane::stop_preview)),
+            )
             .on_action(
                 cx.listener(|this, _: &GoBack, _, cx| {
                     this.pane().clone().update(cx, Pane::go_back)
@@ -435,6 +456,8 @@ impl Render for Browser {
             .text_color(theme::text())
             .child(strip)
             .child(div().flex_1().min_h_0().child(self.pane().clone()))
+            .children(self.pane().read(cx).render_preview(window))
+            .child(self.preview_events())
             .child(self.track_textures(cx))
     }
 }

@@ -42,13 +42,13 @@ pub(super) fn column_label(column: SortColumn) -> &'static str {
 
 /// 排序選單與檢視滑桿的狀態。
 pub(super) struct ViewControls {
-    menu_open: bool,
+    pub(super) menu_open: bool,
     menu_button: FocusHandle,
     menu_items: [FocusHandle; 4],
     slider_focus: FocusHandle,
     /// 上次繪製時滑桿的位置。
     slider_track: Rc<Cell<Bounds<Pixels>>>,
-    slider_dragging: bool,
+    pub(super) slider_dragging: bool,
 }
 
 impl ViewControls {
@@ -128,9 +128,20 @@ impl Pane {
                             .gap(px(2.))
                             .children(modes),
                     )
+                    .child(self.render_preview_switch(cx))
                     .child(self.render_thumbnail_switch(cx)),
             )
             .child(self.render_sort(cx))
+    }
+
+    fn render_preview_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let enabled = self.previews();
+        check_box("previews", "預覽", "懸停預覽圖片", enabled)
+            .aria_description("在圖片上停留片刻，顯示圖片、尺寸與檔案大小")
+            .on_click(cx.listener(move |this, event, window, cx| {
+                this.set_previews(!enabled, cx);
+                this.after_control(event, window, cx);
+            }))
     }
 
     fn render_thumbnail_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

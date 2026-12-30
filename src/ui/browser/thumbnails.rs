@@ -24,7 +24,7 @@ use crate::{
 
 /// 所有分頁共用的縮圖。
 pub struct Thumbnails {
-    source: Arc<dyn Source>,
+    pub(super) source: Arc<dyn Source>,
     loader: Loader<Arc<RenderImage>>,
     /// 目前有需求的分頁。
     panes: HashMap<u64, WeakEntity<Pane>>,
@@ -90,10 +90,7 @@ impl Thumbnails {
                     Loaded::Unchanged => Finished::Unchanged,
                     Loaded::Image(version, pixels) => {
                         let bytes = pixels.bgra.capacity();
-                        let image = RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)
-                            .ok_or(Failure::Invalid)?;
-                        let image = RenderImage::new(vec![Frame::new(image)]);
-                        Finished::Image(version, Arc::new(image), bytes)
+                        Finished::Image(version, render_image(pixels)?, bytes)
                     }
                 })
             });
@@ -117,6 +114,12 @@ impl Thumbnails {
         }
         Self::start_jobs(cx);
     }
+}
+
+pub(super) fn render_image(pixels: crate::thumbnail::Pixels) -> Result<Arc<RenderImage>, Failure> {
+    let image =
+        RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra).ok_or(Failure::Invalid)?;
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
 /// 一張已畫在畫面上的縮圖。
@@ -324,12 +327,24 @@ impl Pane {
 
 /// 在方框正中央以一個影像像素對一個螢幕像素繪製。
 pub(super) fn draw(image: Arc<RenderImage>, frame: Pixels) -> impl IntoElement {
+    draw_image(image, size(frame, frame), None)
+}
+
+pub(super) fn draw_image(
+    image: Arc<RenderImage>,
+    frame: gpui::Size<Pixels>,
+    preview: Option<(u32, u32)>,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let scale = window.scale_factor();
             let pixels = image.size(0);
-            let (width, height) = (pixels.width.0 as f32, pixels.height.0 as f32);
+            let (width, height) = preview
+                .map_or((pixels.width.0 as f32, pixels.height.0 as f32), |(w, h)| {
+                    (w as f32, h as f32)
+                });
+            let radius = if preview.is_some() { px(0.) } else { px(5.) };
             let start = |center: Pixels, side: f32| {
                 px((f32::from(center) * scale - side / 2.).round() / scale)
             };
@@ -338,7 +353,7 @@ pub(super) fn draw(image: Arc<RenderImage>, frame: Pixels) -> impl IntoElement {
                 point(start(center.x, width), start(center.y, height)),
                 size(px(width / scale), px(height / scale)),
             );
-            let radius = px(5.).min(bounds.size.width.min(bounds.size.height) / 2.);
+            let radius = radius.min(bounds.size.width.min(bounds.size.height) / 2.);
             let corners = Corners::all(radius);
             let painted = window.paint_image(bounds, bounds, corners, image.clone(), 0, false);
             if painted.is_ok() {
@@ -347,5 +362,6 @@ pub(super) fn draw(image: Arc<RenderImage>, frame: Pixels) -> impl IntoElement {
             }
         },
     )
-    .size(frame)
+    .w(frame.width)
+    .h(frame.height)
 }

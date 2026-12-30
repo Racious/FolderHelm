@@ -6,6 +6,7 @@ mod grid;
 mod icons;
 mod navigation;
 mod open;
+mod preview;
 mod search;
 mod tabs;
 mod thumbnails;
@@ -167,6 +168,7 @@ pub struct Pane {
     grid: GridState,
     /// 與檢視相同，只屬於這個分頁，並在分頁內保留。
     thumbnails: PaneThumbnails,
+    preview: preview::Preview,
     /// 上一次單擊的項目，第二下落在同一項才算雙擊。畫面內容或排列改變時清除。
     pressed: Option<u32>,
     list_focus: FocusHandle,
@@ -211,9 +213,18 @@ impl Pane {
             .detach();
         cx.subscribe_in(&filter_input, window, Self::on_filter_event)
             .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.stop_preview(cx)
+            }
+        })
+        .detach();
         // 視窗變窄後，仍要看得見目前這一層。
-        cx.observe_window_bounds(window, |this, _, _| this.show_current_level())
-            .detach();
+        cx.observe_window_bounds(window, |this, _, cx| {
+            this.stop_preview(cx);
+            this.show_current_level()
+        })
+        .detach();
         let path_focus = path_input.focus_handle(cx);
         cx.on_blur(&path_focus, window, |_, window, cx| {
             // 只是切換到其他視窗時，保留輸入到一半的路徑。
@@ -244,6 +255,7 @@ impl Pane {
             mode: ViewMode::default(),
             grid: GridState::default(),
             thumbnails: PaneThumbnails::default(),
+            preview: preview::Preview::default(),
             pressed: None,
             list_focus,
             scroll: UniformListScrollHandle::new(),
@@ -325,6 +337,7 @@ impl Pane {
         if mode != self.mode && !matches!(self.opening, Opening::Asking(_)) {
             self.pressed = None;
             self.context.close();
+            self.stop_preview(cx);
             self.mode = mode;
             cx.notify();
         }
@@ -385,6 +398,7 @@ impl Pane {
             return false;
         }
         self.context.close();
+        self.stop_preview(cx);
         let now = Instant::now();
         if finished || failed {
             self.timings.loaded = Some(now);
@@ -407,6 +421,7 @@ impl Pane {
             this.update(cx, |this, cx| {
                 if this.listing.apply_view(result) {
                     this.timings.sorted = Some(Instant::now());
+                    this.stop_preview(cx);
                     this.after_sort();
                     cx.notify();
                 }
@@ -571,7 +586,13 @@ impl Pane {
         }
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_move(event, window, cx);
         if self.scrollbar_grab.is_some() {
             if event.pressed_button == Some(MouseButton::Left) {
                 self.drag_scrollbar(event.position.y);

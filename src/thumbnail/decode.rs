@@ -505,7 +505,40 @@ impl Bits<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Square(u32),
+    Preview([(u32, u32); 2]),
+}
+
+/// 在游標兩側與上下的候選區中，選出能呈現最多實體像素的尺寸。
+pub(crate) fn preview_fit(
+    (width, height): (u32, u32),
+    frames: [(u32, u32); 2],
+) -> Result<(u32, u32), Failure> {
+    frames
+        .into_iter()
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| {
+            let ratio = (w as f64 / width as f64)
+                .min(h as f64 / height as f64)
+                .min(1.);
+            let scaled = |side: u32| ((side as f64 * ratio).round() as u32).max(1);
+            (scaled(width), scaled(height))
+        })
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .ok_or(Failure::TooLarge)
+}
+
 pub(super) fn decode(bytes: &[u8], plan: &Plan, frame: u32) -> Result<Pixels, Failure> {
+    render(bytes, plan, Target::Square(frame)).map(|(pixels, _)| pixels)
+}
+
+pub(super) fn render(
+    bytes: &[u8],
+    plan: &Plan,
+    frame: Target,
+) -> Result<(Pixels, (u32, u32)), Failure> {
     let reader = Cursor::new(bytes);
     let invalid = |_| Failure::Invalid;
     match plan.format {
@@ -531,7 +564,11 @@ pub(super) fn decode(bytes: &[u8], plan: &Plan, frame: u32) -> Result<Pixels, Fa
     }
 }
 
-fn shrink(mut decoder: impl ImageDecoder, plan: &Plan, frame: u32) -> Result<Pixels, Failure> {
+fn shrink(
+    mut decoder: impl ImageDecoder,
+    plan: &Plan,
+    frame: Target,
+) -> Result<(Pixels, (u32, u32)), Failure> {
     let (width, height) = decoder.dimensions();
     if (width, height) != plan.size {
         return Err(Failure::Invalid);
@@ -544,8 +581,20 @@ fn shrink(mut decoder: impl ImageDecoder, plan: &Plan, frame: u32) -> Result<Pix
         .read_image(&mut full)
         .map_err(|_| Failure::Invalid)?;
 
-    // 長寬互換不影響長邊，因此先縮小再轉正，只需要小的暫存。
-    let (to_width, to_height) = fit(width, height, frame);
+    // 先用轉正後的尺寸選框，再回到原始座標縮小，最後才旋轉像素。
+    let swap = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let orient = |(w, h)| if swap { (h, w) } else { (w, h) };
+    let original = orient((width, height));
+    let (to_width, to_height) = match frame {
+        Target::Square(side) => fit(width, height, side),
+        Target::Preview(frames) => orient(preview_fit(original, frames)?),
+    };
     let source = Source {
         bytes: &full,
         width: width as usize,
@@ -572,11 +621,14 @@ fn shrink(mut decoder: impl ImageDecoder, plan: &Plan, frame: u32) -> Result<Pix
     for pixel in bgra.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    Ok(Pixels {
-        width: bgra.width(),
-        height: bgra.height(),
-        bgra: bgra.into_raw(),
-    })
+    Ok((
+        Pixels {
+            width: bgra.width(),
+            height: bgra.height(),
+            bgra: bgra.into_raw(),
+        },
+        original,
+    ))
 }
 
 /// 一個目標像素取用的來源範圍起點，以及各自的權重；權重合計為 1。

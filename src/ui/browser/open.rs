@@ -110,6 +110,7 @@ impl Pane {
         self.scrollbar_grab = None;
         self.end_slider_drag(cx);
         self.next_question += 1;
+        self.stop_preview(cx);
         self.context.close();
         self.opening = Opening::Asking(Question {
             id: self.next_question,
@@ -166,6 +167,7 @@ impl Pane {
 
     /// 放棄尚未交給系統的請求，包含等候確認的詢問。已經交出的無法收回。
     pub(super) fn cancel_opening(&mut self, cx: &mut Context<Self>) {
+        self.stop_preview(cx);
         self.context.close();
         // 離開、重排或取消詢問之後，要重新點兩下才算雙擊。
         self.pressed = None;

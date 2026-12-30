@@ -388,6 +388,7 @@ fn the_controls_fit_narrow_windows(cx: &mut TestAppContext) {
                 "mode-4",
                 "mode-5",
                 "thumbnails",
+                "previews",
                 "sort-order",
                 "sort-menu",
                 "view-slider",

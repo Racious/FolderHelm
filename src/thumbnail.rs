@@ -19,6 +19,7 @@ use std::{
 
 use futures::{FutureExt, future::BoxFuture};
 
+pub(crate) use decode::preview_fit;
 pub use decode::{Pixels, check_size, fit};
 pub use loader::{Finished, Job, Limits, Loader, Stats, Want};
 
@@ -100,9 +101,31 @@ pub enum Loaded {
     Image(Version, Pixels),
 }
 
-/// 讀取縮圖的來源。測試以替身控制完成順序。
+pub struct PreviewRequest {
+    pub path: std::path::PathBuf,
+    /// 分別是左右、上下兩組中較大一側能提供的實體像素。
+    pub frames: [(u32, u32); 2],
+    pub cancel: CancelToken,
+}
+
+#[derive(Debug)]
+pub struct PreviewImage {
+    pub pixels: Pixels,
+    pub original: (u32, u32),
+    pub bytes: u64,
+}
+
+/// 讀取圖片的來源。測試以替身控制完成順序。
 pub trait Source: Send + Sync {
     fn load(&self, request: Request) -> BoxFuture<'static, Result<Loaded, Failure>>;
+
+    /// 僅提供縮圖的來源不支援預覽。
+    fn preview(
+        &self,
+        _request: PreviewRequest,
+    ) -> BoxFuture<'static, Result<PreviewImage, Failure>> {
+        futures::future::ready(Err(Failure::Unreadable)).boxed()
+    }
 }
 
 /// 目前與最高的位元組數。
@@ -152,6 +175,28 @@ pub struct System {
 }
 
 impl Source for System {
+    fn preview(
+        &self,
+        request: PreviewRequest,
+    ) -> BoxFuture<'static, Result<PreviewImage, Failure>> {
+        let heavy = self.heavy.clone();
+        async move {
+            let (version, bytes) =
+                windows::read(&windows::Local, &request.path, None, &request.cancel)?
+                    .ok_or(Failure::Changed)?;
+            let (pixels, original) =
+                process(&bytes, &request.cancel, &heavy, &Usage::default(), |plan| {
+                    decode::render(&bytes, plan, decode::Target::Preview(request.frames))
+                })?;
+            Ok(PreviewImage {
+                pixels,
+                original,
+                bytes: version.size,
+            })
+        }
+        .boxed()
+    }
+
     fn load(&self, request: Request) -> BoxFuture<'static, Result<Loaded, Failure>> {
         let heavy = self.heavy.clone();
         async move { load(&windows::Local, &request, &heavy) }.boxed()
@@ -169,17 +214,26 @@ fn load(
         return Ok(Loaded::Unchanged);
     };
     let _input = request.usage.input.hold(bytes.capacity() as u64);
-    let plan = decode::plan(&bytes)?;
+    let pixels = process(&bytes, &request.cancel, heavy, &request.usage, |plan| {
+        decode::decode(&bytes, plan, request.place.frame)
+    })?;
+    Ok(Loaded::Image(version, pixels))
+}
+
+fn process<T>(
+    bytes: &[u8],
+    cancel: &CancelToken,
+    heavy: &Mutex<()>,
+    usage: &Usage,
+    render: impl FnOnce(&decode::Plan) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let plan = decode::plan(bytes)?;
     let _turn =
         (plan.buffers > LIGHT_DECODE).then(|| heavy.lock().unwrap_or_else(PoisonError::into_inner));
-    if request.cancel.is_cancelled() {
+    if cancel.is_cancelled() {
         return Err(Failure::Cancelled);
     }
-    let _decoding = request.usage.decoding.hold(plan.buffers);
+    let _decoding = usage.decoding.hold(plan.buffers);
     // 解碼器遇到刻意破壞的檔案時可能中止，不能連帶結束程式。
-    let pixels = catch_unwind(AssertUnwindSafe(|| {
-        decode::decode(&bytes, &plan, request.place.frame)
-    }))
-    .unwrap_or(Err(Failure::Invalid))?;
-    Ok(Loaded::Image(version, pixels))
+    catch_unwind(AssertUnwindSafe(|| render(&plan))).unwrap_or(Err(Failure::Invalid))
 }

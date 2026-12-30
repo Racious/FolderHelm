@@ -359,6 +359,7 @@ impl Pane {
             });
         let cell = div()
             .id(("row", index as usize))
+            .on_mouse_move(cx.listener(move |pane, _, _, _| pane.preview.hit = Some(index)))
             .debug_selector(|| format!("item-{item}"))
             .role(Role::ListBoxOption)
             .when_some(spoken, |cell, text| cell.aria_label(text))

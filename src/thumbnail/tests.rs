@@ -1445,3 +1445,54 @@ fn demand_never_exceeds_what_the_cache_can_hold() {
     loader.demand(1, wants(names.iter().map(String::as_str)));
     assert!(loader.next_job().is_none(), "再次繪製時不重複讀取");
 }
+
+#[test]
+fn preview_scales_after_orientation_and_keeps_source_metadata() {
+    let root = sample("preview");
+    let path = root.join("sample.jpg");
+    let system = System::default();
+    let load = |frames| {
+        futures::executor::block_on(system.preview(PreviewRequest {
+            path: path.clone(),
+            frames,
+            cancel: CancelToken::default(),
+        }))
+    };
+    let frames = [(1280, 720), (0, 0)];
+    for (input, mark, original, expected) in [
+        ((1600, 400), 1, (1600, 400), (1280, 320)),
+        ((400, 1600), 1, (400, 1600), (180, 720)),
+        ((3, 2), 1, (3, 2), (3, 2)),
+        ((1, 16384), 1, (1, 16384), (1, 720)),
+        ((16384, 1), 1, (16384, 1), (1280, 1)),
+        ((1600, 400), 6, (400, 1600), (180, 720)),
+    ] {
+        let data = Kind::Png.encode(input.0, input.1, CORNERS, mark);
+        std::fs::write(&path, &data).unwrap();
+        let image = load(frames).unwrap();
+        assert_eq!(image.original, original);
+        assert_eq!(image.bytes, data.len() as u64);
+        assert_eq!((image.pixels.width, image.pixels.height), expected);
+        if mark == 6 {
+            assert_eq!(pixel(&image.pixels, 0, 0), BLUE);
+        }
+    }
+    let rotated = Kind::Jpeg.encode(800, 400, CORNERS, 6);
+    std::fs::write(&path, rotated).unwrap();
+    let image = load([(200, 600), (800, 100)]).unwrap();
+    assert_eq!(image.original, (400, 800));
+    assert_eq!((image.pixels.width, image.pixels.height), (200, 400));
+    let moved = root.join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::remove_file(moved).unwrap();
+    assert!(load(frames).is_err());
+    for data in [
+        vec![1, 2, 3],
+        png_header(MAX_SIDE + 1, 1),
+        webp(&[(b"VP8X", &webp_canvas(2, 20, 20)), (b"ANIM", &[0; 6])]),
+    ] {
+        std::fs::write(&path, data).unwrap();
+        assert!(load(frames).is_err());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

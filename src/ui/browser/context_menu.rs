@@ -87,6 +87,9 @@ impl ContextMenu {
             focus: std::array::from_fn(|_| cx.focus_handle()),
         }
     }
+    pub(super) fn is_open(&self) -> bool {
+        self.popup.is_some()
+    }
     pub(super) fn close(&mut self) {
         self.popup = None;
     }
@@ -103,6 +106,7 @@ impl Pane {
     }
 
     fn show_context(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_preview(cx);
         self.pressed = None;
         self.scrollbar_grab = None;
         self.end_slider_drag(cx);
