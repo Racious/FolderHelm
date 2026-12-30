@@ -12,7 +12,7 @@ mod window_icon;
 
 use gpui::{
     App, AppContext, Bounds, Entity, Pixels, Render, Size, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, px, size,
+    WindowHandle, WindowOptions, point, px, size,
 };
 
 use crate::{
@@ -43,6 +43,26 @@ pub fn open_window<V: 'static + Render>(
     )
 }
 
+/// 標題列與邊框另外加在內容之外，上下、左右各分一半。
+/// 100% 縮放時最大，為 16×39；比例越高，換算後越小。
+const FRAME: Size<Pixels> = size(px(16.), px(40.));
+
+/// 扣除工作列後可放視窗的範圍。大小取自 `visible`，起點仍用螢幕的：
+/// GPUI 開窗用的 `SetWindowPlacement` 以工作區左上角為原點，工作列在上方或左側時，
+/// 若連起點也用 `visible` 的，系統會再推移一次。
+fn work_area(screen: Bounds<Pixels>, visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(screen.origin, visible.size)
+}
+
+/// 置中於扣除工作列後的範圍；放不下時縮小，但不小於 `min`。
+/// 連 `min` 都放不下時靠左上，標題列才拖得到。
+fn place(area: Bounds<Pixels>, wanted: Size<Pixels>, min: Size<Pixels>) -> Bounds<Pixels> {
+    let content = wanted.min(&(area.size - FRAME)).max(&min);
+    let centered = Bounds::centered_at(area.center(), content).origin;
+    let first = area.origin + point(FRAME.width / 2., FRAME.height / 2.);
+    Bounds::new(centered.max(&first), content)
+}
+
 /// `focus` 為假時，視窗會顯示但不搶走目前的輸入焦點。
 pub fn open_window_with<V: 'static + Render>(
     title: &str,
@@ -52,7 +72,14 @@ pub fn open_window_with<V: 'static + Render>(
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<WindowHandle<V>> {
-    let bounds = Bounds::centered(None, window_size, cx);
+    let bounds = match cx.primary_display() {
+        Some(display) => place(
+            work_area(display.bounds(), display.visible_bounds()),
+            window_size,
+            min_size,
+        ),
+        None => Bounds::centered(None, window_size, cx),
+    };
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -128,4 +155,82 @@ pub fn launch(launch: Launch, cx: &mut App) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    const WANTED: Size<Pixels> = size(px(1180.), px(760.));
+    const MIN: Size<Pixels> = size(px(720.), px(420.));
+
+    /// 連同標題列與邊框的範圍。
+    fn outer(content: Bounds<Pixels>, frame: Size<Pixels>) -> Bounds<Pixels> {
+        Bounds::centered_at(content.center(), content.size + frame)
+    }
+
+    #[test]
+    fn window_keeps_its_size_when_the_work_area_has_room() {
+        assert_eq!(
+            place(area(0., 0., 1920., 1032.), WANTED, MIN),
+            area(370., 136., 1180., 760.)
+        );
+        // 恰好放得下。
+        assert_eq!(
+            place(area(0., 0., 1196., 800.), WANTED, MIN),
+            area(8., 20., 1180., 760.)
+        );
+    }
+
+    /// 1920×1200、150%，工作列在下方：原本的高度加上標題列會被工作列蓋住。
+    #[test]
+    fn window_shrinks_to_stay_above_the_taskbar() {
+        assert_eq!(
+            place(area(0., 0., 1280., 752.), WANTED, MIN),
+            area(50., 20., 1180., 712.)
+        );
+        assert_eq!(
+            place(area(0., 0., 1195., 799.), WANTED, MIN),
+            area(8., 20., 1179., 759.)
+        );
+    }
+
+    /// 開窗座標以工作區左上角為原點，所以工作列在哪一側都得到相同位置。
+    #[test]
+    fn window_is_not_shifted_twice_by_a_taskbar_on_top_or_left() {
+        let screen = area(0., 0., 1280., 800.);
+        for visible in [
+            area(0., 0., 1280., 752.),
+            area(0., 48., 1280., 752.),
+            area(48., 0., 1232., 800.),
+            area(0., 0., 1232., 800.),
+        ] {
+            let area = work_area(screen, visible);
+            let window = outer(place(area, WANTED, MIN), FRAME);
+            assert_eq!(area.origin, screen.origin);
+            assert!(area.contains(&window.origin), "{visible:?}");
+            assert!(window.right() <= area.right(), "{visible:?}");
+            assert!(window.bottom() <= area.bottom(), "{visible:?}");
+        }
+    }
+
+    #[test]
+    fn minimum_window_fits_when_the_work_area_is_just_large_enough() {
+        let area = area(0., 0., 736., 460.);
+        let content = place(area, WANTED, MIN);
+        assert_eq!(content.size, MIN);
+        assert_eq!(outer(content, FRAME), area);
+    }
+
+    #[test]
+    fn title_bar_stays_reachable_when_even_the_minimum_does_not_fit() {
+        assert_eq!(
+            place(area(0., 0., 640., 400.), WANTED, MIN),
+            area(8., 20., 720., 420.)
+        );
+    }
 }
