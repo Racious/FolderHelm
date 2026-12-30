@@ -36,13 +36,14 @@ use windows::{
         UI::Shell::{
             AssocIsDangerous, Common::ITEMIDLIST, GPFIDL_DEFAULT, ILCreateFromPathW, ILFree,
             SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-            SHGetPathFromIDListEx, ShellExecuteExW,
+            SHGetPathFromIDListEx, SHOpenFolderAndSelectItems, ShellExecuteExW,
         },
     },
     core::{HSTRING, PCWSTR},
 };
 
-use super::{Identity, OpenError, Opener, Target};
+use super::{Identity, OpenError, Opener, RevealTarget, Target};
+use crate::enumerate::CancelToken;
 use crate::paths;
 
 /// 一般的視窗顯示方式。常數所在的模組不需要為此啟用。
@@ -64,13 +65,18 @@ fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> windows::
 
 /// 只查詢屬性，不讀取內容，也不跟隨連結。
 pub(super) fn identify(path: &Path) -> Result<Identity, OpenError> {
+    identify_kind(path, false)
+}
+
+pub(super) fn identify_kind(path: &Path, folder: bool) -> Result<Identity, OpenError> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(path)?;
     let metadata = file.metadata()?;
     let attributes = metadata.file_attributes();
-    if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 || !metadata.is_file() {
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != folder || (!folder && !metadata.is_file())
+    {
         return Err(if metadata.is_symlink() {
             OpenError::Redirected
         } else {
@@ -202,6 +208,23 @@ impl Opener for System {
         unsafe { AssocIsDangerous(PCWSTR(extension.as_ptr())) }.as_bool()
     }
 
+    fn reveal(&self, target: &RevealTarget, cancel: &CancelToken) -> Result<(), OpenError> {
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let _apartment = Apartment::new()?;
+                    let item = selection(target)?;
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    // SAFETY: 傳入有效的絕對 PIDL，子項陣列為空表示在上一層選取該項目本身。
+                    unsafe { SHOpenFolderAndSelectItems(item.0, None, 0) }.map_err(open_error)
+                })?
+                .join()
+                .unwrap_or_else(|_| Err(OpenError::Other("定位時發生未預期的錯誤".into())))
+        })
+    }
+
     fn launch(&self, target: &Target) -> Result<(), OpenError> {
         // 專用執行緒才能確定 COM 環境，也不影響共用的背景執行緒。
         thread::scope(|scope| {
@@ -211,6 +234,29 @@ impl Opener for System {
                 .unwrap_or_else(|_| Err(OpenError::Other("處理時發生未預期的錯誤".into())))
         })
     }
+}
+
+fn selection(target: &RevealTarget) -> Result<Item, OpenError> {
+    let item = Item::new(target.path())?;
+    let found = item.path().ok_or(OpenError::Ambiguous)?;
+    if found.file_name() != target.path.file_name() {
+        return Err(OpenError::Ambiguous);
+    }
+    if super::inspect_kind(&found, target.folder)?.1 != target.identity {
+        return Err(OpenError::Changed);
+    }
+    // 殼層會展開上層的 8.3 短名。另核對父目錄，不能只憑檔案識別碼接受其他目錄的硬連結。
+    if found.parent() != target.path.parent() {
+        let parent_id = |path: &Path| -> Result<_, OpenError> {
+            let parent = path.parent().ok_or(OpenError::Ambiguous)?;
+            let id = super::inspect_kind(parent, true)?.1;
+            Ok((id.volume, id.file))
+        };
+        if parent_id(&found)? != parent_id(target.path())? {
+            return Err(OpenError::Ambiguous);
+        }
+    }
+    Ok(item)
 }
 
 /// 使用預設動作，不帶參數、不要求提權，也不略過系統的安全性提示。
@@ -246,6 +292,40 @@ mod tests {
             std::env::temp_dir().join(format!("folderhelm-open-{name}-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn menu_selection_preflight() {
+        let root = sample("menu");
+        struct Sample(PathBuf);
+        impl Drop for Sample {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _sample = Sample(root.clone());
+        let file = root.join("中文 空格 & %TEMP%,e\u{301}😀.txt");
+        fs::write(&file, b"").unwrap();
+        let _apartment = Apartment::new().unwrap();
+        for (path, folder) in [(&root, true), (&file, false)] {
+            let (plain, identity) = super::super::inspect_kind(path, folder).unwrap();
+            assert!(super::super::inspect_kind(path, !folder).is_err());
+            let target = RevealTarget {
+                path: plain,
+                folder,
+                identity,
+            };
+            let found = selection(&target).unwrap().path().unwrap();
+            assert_eq!(found.file_name(), target.path().file_name());
+            assert_eq!(
+                fs::canonicalize(found).unwrap(),
+                fs::canonicalize(path).unwrap()
+            );
+            if !folder {
+                fs::remove_file(path).unwrap();
+                assert!(selection(&target).is_err());
+            }
+        }
     }
 
     #[test]

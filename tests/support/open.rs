@@ -6,16 +6,24 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use folderhelm::open::{OpenError, Opener, Target};
+use folderhelm::{
+    enumerate::CancelToken,
+    open::{OpenError, Opener, RevealTarget, Target},
+};
 
 #[derive(Default)]
 pub struct FakeOpener {
     launched: Mutex<Vec<PathBuf>>,
+    revealed: Mutex<Vec<PathBuf>>,
     failure: Mutex<Option<OpenError>>,
 }
 
 #[allow(dead_code, reason = "各測試檔使用的部分不同")]
 impl FakeOpener {
+    pub fn revealed(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.revealed.lock().unwrap())
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::default()
     }
@@ -35,6 +43,13 @@ impl Opener for FakeOpener {
     /// 不查詢系統，結果才不受測試機的設定影響。
     fn is_dangerous(&self, extension: &OsStr) -> bool {
         extension.eq_ignore_ascii_case(".flagged")
+    }
+
+    fn reveal(&self, target: &RevealTarget, cancel: &CancelToken) -> Result<(), OpenError> {
+        if !cancel.is_cancelled() {
+            self.revealed.lock().unwrap().push(target.path().into());
+        }
+        self.failure.lock().unwrap().clone().map_or(Ok(()), Err)
     }
 
     fn launch(&self, target: &Target) -> Result<(), OpenError> {

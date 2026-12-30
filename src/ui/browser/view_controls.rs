@@ -17,7 +17,7 @@ use crate::{
     ui::theme::{self, icon},
 };
 
-const COLUMNS: [SortColumn; 4] = [
+pub(super) const COLUMNS: [SortColumn; 4] = [
     SortColumn::Name,
     SortColumn::Modified,
     SortColumn::Type,

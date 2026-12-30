@@ -36,6 +36,43 @@ fn describe(reason: impl std::fmt::Display, path: &Path) -> SharedString {
 }
 
 impl Pane {
+    pub(super) fn reveal_in_explorer(
+        &mut self,
+        path: PathBuf,
+        folder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(opener) = self.opener.clone() else {
+            return;
+        };
+        if !matches!(self.opening, Opening::Idle) {
+            return;
+        }
+        self.notice = Some(describe("正在檔案總管中定位", &path));
+        let cancel = CancelToken::default();
+        let result = cx.background_spawn({
+            let cancel = cancel.clone();
+            let path = path.clone();
+            async move { crate::open::RevealTarget::send(&path, folder, &*opener, &cancel) }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = result.await;
+            this.update(cx, |this, cx| {
+                this.opening = Opening::Idle;
+                this.notice = result
+                    .err()
+                    .map(|error| describe(format!("無法在檔案總管中顯示，{error}"), &path));
+                cx.notify();
+            })
+            .ok();
+        });
+        self.opening = Opening::Working {
+            cancel,
+            _task: task,
+        };
+        cx.notify();
+    }
+
     pub(super) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(opener) = self.opener.clone() else {
             self.notice = Some("這個模式只供瀏覽，不會開啟檔案".into());
@@ -73,6 +110,7 @@ impl Pane {
         self.scrollbar_grab = None;
         self.end_slider_drag(cx);
         self.next_question += 1;
+        self.context.close();
         self.opening = Opening::Asking(Question {
             id: self.next_question,
             target,
@@ -128,6 +166,7 @@ impl Pane {
 
     /// 放棄尚未交給系統的請求，包含等候確認的詢問。已經交出的無法收回。
     pub(super) fn cancel_opening(&mut self, cx: &mut Context<Self>) {
+        self.context.close();
         // 離開、重排或取消詢問之後，要重新點兩下才算雙擊。
         self.pressed = None;
         match std::mem::take(&mut self.opening) {

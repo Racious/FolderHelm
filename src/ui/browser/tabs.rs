@@ -100,9 +100,20 @@ impl Browser {
     pub fn open_tab(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         let places = self.places.clone();
         let opener = self.opener.clone();
+        let pane = cx.new(|cx| Pane::new(location, places, opener, window, cx));
+        cx.subscribe_in(
+            &pane,
+            window,
+            |this, source, event: &super::context_menu::OpenInTab, window, cx| {
+                if this.pane() == source {
+                    this.open_tab(Location::Folder(event.0.clone()), window, cx);
+                }
+            },
+        )
+        .detach();
         self.tabs.push(Tab {
             id: self.next_id,
-            pane: cx.new(|cx| Pane::new(location, places, opener, window, cx)),
+            pane,
             focus: cx.focus_handle().tab_stop(true),
         });
         self.next_id += 1;

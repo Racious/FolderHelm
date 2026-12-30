@@ -385,6 +385,12 @@ impl Pane {
                     cell.hover(|style| style.bg(theme::hover()))
                 }
             })
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event, window, cx| {
+                    this.context_at(Some(index), event, window, cx)
+                }),
+            )
             .on_click(cx.listener(move |this, event, window, cx| {
                 cx.stop_propagation();
                 this.on_row_click(index, event, window, cx)

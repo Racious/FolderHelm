@@ -94,6 +94,7 @@ impl Pane {
 
     /// 只更換範圍與輸入框的說明，不重新載入。
     pub(super) fn change_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.context.close();
         self.scope = scope;
         self.filter_input
             .update(cx, |input, cx| input.set_label(scope.label(), cx));

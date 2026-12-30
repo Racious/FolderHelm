@@ -1,6 +1,7 @@
 //! 一個分頁的瀏覽畫面：位置、歷史、清單、選取與捲動。視窗本身見 `tabs`。
 
 mod confirm;
+mod context_menu;
 mod grid;
 mod icons;
 mod navigation;
@@ -183,6 +184,7 @@ pub struct Pane {
     next_question: u64,
     confirm_focus: ConfirmFocus,
     controls: ViewControls,
+    context: context_menu::ContextMenu,
 }
 
 impl Drop for Pane {
@@ -256,6 +258,7 @@ impl Pane {
             next_question: 0,
             confirm_focus: ConfirmFocus::new(cx),
             controls: ViewControls::new(cx),
+            context: context_menu::ContextMenu::new(cx),
         };
         let weak = cx.weak_entity();
         cx.on_release(move |_, cx| Thumbnails::release(weak, cx))
@@ -321,6 +324,7 @@ impl Pane {
     pub fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if mode != self.mode && !matches!(self.opening, Opening::Asking(_)) {
             self.pressed = None;
+            self.context.close();
             self.mode = mode;
             cx.notify();
         }
@@ -380,6 +384,7 @@ impl Pane {
         if !self.listing.apply(generation, update) {
             return false;
         }
+        self.context.close();
         let now = Instant::now();
         if finished || failed {
             self.timings.loaded = Some(now);
@@ -411,6 +416,7 @@ impl Pane {
     }
 
     fn after_sort(&mut self) {
+        self.context.close();
         self.pressed = None;
         self.forget_anchor();
         if !matches!(self.listing.status(), Status::Ready(_)) {
@@ -497,6 +503,9 @@ impl Pane {
 
     /// 按住不放時只算一次，否則會連續開啟同一個檔案。按鍵設定無法分辨，因此在這裡處理。
     fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_shortcut(event, window, cx) {
+            return;
+        }
         let keystroke = &event.keystroke;
         if keystroke.key == "enter" && !keystroke.modifiers.modified() {
             cx.stop_propagation();
@@ -796,6 +805,10 @@ impl Pane {
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.jump_to(0, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.jump_to(usize::MAX, cx)))
             .on_key_down(cx.listener(Self::on_list_key))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|pane, event, window, cx| pane.context_at(None, event, window, cx)),
+            )
             .on_click(cx.listener(Self::on_blank_click))
             .relative()
             .flex_1()
@@ -915,6 +928,7 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_context(window, cx);
         self.restore_list_focus(window, cx);
         self.close_unfocused_menu(window);
         self.sync_layout(window);
@@ -952,6 +966,7 @@ impl Render for Pane {
             )
             .child(self.render_status(window, cx))
             .children(self.render_menu_backdrop(cx))
+            .children(self.render_context(window, cx))
             .children(self.render_confirm(cx))
     }
 }

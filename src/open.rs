@@ -21,6 +21,9 @@ pub trait Opener: Send + Sync {
     fn is_dangerous(&self, extension: &OsStr) -> bool;
     /// 交給使用者的預設程式。會等候系統處理，不可在 UI 執行緒呼叫。
     fn launch(&self, target: &Target) -> Result<(), OpenError>;
+    /// 在檔案總管中選取項目。會等候系統處理，不可在 UI 執行緒呼叫。
+    /// 取消只會阻止尚未交給系統的請求，已交出的請求無法收回。
+    fn reveal(&self, target: &RevealTarget, cancel: &CancelToken) -> Result<(), OpenError>;
 }
 
 /// 真正交給 Windows 的實作。只供一般瀏覽使用；套件外無法取得，整合測試因此不會誤用。
@@ -284,8 +287,48 @@ impl Target {
     }
 }
 
+/// 顯示位置只允許選取，不能用來執行檔案。
+pub struct RevealTarget {
+    path: PathBuf,
+    folder: bool,
+    identity: Identity,
+}
+
+impl RevealTarget {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn send(
+        path: &Path,
+        folder: bool,
+        opener: &dyn Opener,
+        cancel: &CancelToken,
+    ) -> Result<(), OpenError> {
+        let (path, identity) = inspect_kind(path, folder)?;
+        if path.file_name().is_none() {
+            return Err(OpenError::Ambiguous);
+        }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        opener.reveal(
+            &Self {
+                path,
+                folder,
+                identity,
+            },
+            cancel,
+        )
+    }
+}
+
 /// 檢查路徑，回傳一般格式的路徑與目前的檔案。
 fn inspect(path: &Path) -> Result<(PathBuf, Identity), OpenError> {
+    inspect_kind(path, false)
+}
+
+fn inspect_kind(path: &Path, folder: bool) -> Result<(PathBuf, Identity), OpenError> {
     let exact = paths::exact(path)?;
     // 其他程式不一定接受 `\\?\` 格式，因此交付一般格式，並排除兩者意義不同的名稱。
     let units: Vec<u16> = exact.as_os_str().encode_wide().skip(4).collect();
@@ -300,8 +343,8 @@ fn inspect(path: &Path) -> Result<(PathBuf, Identity), OpenError> {
         return Err(OpenError::TooLong);
     }
     paths::check_local(&exact)?;
-    let identity = windows::identify(&exact)?;
-    if windows::identify(&plain).as_ref() != Ok(&identity) {
+    let identity = windows::identify_kind(&exact, folder)?;
+    if windows::identify_kind(&plain, folder).as_ref() != Ok(&identity) {
         return Err(OpenError::Ambiguous);
     }
     Ok((plain, identity))
