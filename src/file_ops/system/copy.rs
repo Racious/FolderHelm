@@ -6,6 +6,8 @@ use windows::{
     core::{GUID, HSTRING},
 };
 
+mod verify;
+
 pub(super) const SPACE: Error = Error::Invalid("目的磁碟空間不足");
 const LONG: Error = Error::Invalid("目的路徑超過 259 個 UTF-16 單位");
 const CANCEL: Error = Error::Invalid("已取消");

@@ -34,6 +34,7 @@ use windows::Win32::{
 pub mod copy;
 pub(crate) mod identity;
 mod recycle;
+mod volume;
 pub(crate) use recycle::{Receipt, Recycler, system_recycler};
 
 pub struct Local;
