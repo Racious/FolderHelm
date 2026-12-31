@@ -31,6 +31,7 @@ use windows::Win32::{
     },
 };
 
+pub mod copy;
 mod recycle;
 pub(crate) use recycle::{Receipt, Recycler, system_recycler};
 
@@ -43,6 +44,7 @@ impl From<io::Error> for Error {
             Some(5 | 19 | 1314) => Self::Denied,
             Some(15 | 21 | 55 | 1167) => Self::Offline,
             Some(32 | 33 | 1224) => Self::Busy,
+            Some(39 | 112 | 1295) => copy::SPACE,
             Some(80 | 183) => Self::Exists,
             Some(145) => Self::NotEmpty,
             _ => Self::Other(e.to_string()),
@@ -272,6 +274,68 @@ fn rename_handle(file: &File, destination: &Path, folder: bool) -> Result<()> {
     }
 }
 
+/// 只接受 exact 產生的本機完整路徑。建立時即鎖住目錄，不能再按名稱認領。
+fn create_directory(path: &Path, preserve_attributes: bool) -> Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows::{
+        Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem::*},
+        Win32::{
+            Foundation::{OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING},
+            Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE},
+            System::IO::IO_STATUS_BLOCK,
+        },
+        core::PWSTR,
+    };
+    let mut text: Vec<_> = path.as_os_str().encode_wide().collect();
+    if !text.starts_with(&[92, 92, 63, 92]) {
+        return Err(Error::Changed);
+    }
+    text[1] = 63; // \\?\ → \??\
+    let length = u16::try_from(text.len() * 2).map_err(|_| Error::Invalid("路徑太長"))?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(text.as_mut_ptr()),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as _,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let mut handle = HANDLE::default();
+    let mut access = FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE;
+    if preserve_attributes {
+        access |= FILE_WRITE_ATTRIBUTES;
+    }
+    // SAFETY: 名稱、屬性、輸出皆在同步呼叫期間有效，成功才接管新控制代碼。
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attrs,
+            &mut io_status,
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    };
+    if status.is_err() {
+        return Err(
+            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32).into(),
+        );
+    }
+    Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+fn created_key(file: &File) -> Result<Key> {
+    key(file, true).map_err(|_| Error::Invalid("資料夾已建立但無法確認身分，未加入復原"))
+}
+
 impl FileOps for Local {
     fn inspect(&self, path: &Path, folder: bool) -> Result<Item> {
         if path.file_name().is_some_and(|n| n.to_str().is_none()) {
@@ -289,8 +353,8 @@ impl FileOps for Local {
         let full = exact(parent)?;
         let _held = parents(&full)?;
         let path = full.join(name);
-        std::fs::create_dir(&path)?;
-        let id = key(&open(&path, 0)?, true)?;
+        let directory = create_directory(&path, false)?;
+        let id = created_key(&directory)?;
         Ok(Item {
             path: parent.join(name),
             key: id,
@@ -358,6 +422,28 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap()
         }
+    }
+
+    #[test]
+    fn created_directory_cannot_be_substituted() {
+        let t = Temp::new();
+        let path = t.0.join("new");
+        let old = t.0.join("old");
+        fs::create_dir(&old).unwrap();
+        let old_key = folder_key(&old).unwrap();
+        let file = create_directory(&exact(&path).unwrap(), false).unwrap();
+        let replace = || fs::rename(&path, t.0.join("away")).and_then(|_| fs::rename(&old, &path));
+        assert!(replace().is_err());
+        let item = Item {
+            path: path.clone(),
+            key: created_key(&file).unwrap(),
+            folder: true,
+        };
+        assert!(replace().is_err());
+        drop(file);
+        replace().unwrap();
+        assert_eq!(Local.undo_create(&item), Err(Error::Changed));
+        assert_eq!(folder_key(&path).unwrap(), old_key);
     }
 
     #[test]

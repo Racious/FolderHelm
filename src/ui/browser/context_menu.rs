@@ -28,6 +28,8 @@ enum Command {
     Create,
     Rename,
     Trash,
+    Copy,
+    Paste,
     CopyPath,
     CopyName,
     Reload,
@@ -42,6 +44,8 @@ impl Command {
         match self {
             Self::Open => "開啟",
             Self::NewTab => "在新分頁開啟",
+            Self::Copy => "複製",
+            Self::Paste => "貼上",
             Self::Trash => "移到資源回收筒",
             Self::Rename => "重新命名",
             Self::Create => "新增資料夾",
@@ -63,6 +67,7 @@ impl Command {
 }
 
 struct Popup {
+    transfer: bool,
     trash: bool,
     writable: bool,
     target: Subject,
@@ -92,13 +97,20 @@ impl Popup {
         if self.trash && self.branch.is_none() {
             commands.push(Trash)
         }
+        if self.transfer && self.branch.is_none() {
+            if self.target.name.is_some() || !self.target.batch.is_empty() {
+                commands.push(Copy)
+            } else if self.writable {
+                commands.push(Paste)
+            }
+        }
         commands
     }
 }
 
 pub(super) struct ContextMenu {
     popup: Option<Popup>,
-    focus: [FocusHandle; 7],
+    focus: [FocusHandle; 8],
 }
 
 impl ContextMenu {
@@ -153,6 +165,7 @@ impl Pane {
             },
         };
         self.context.popup = Some(Popup {
+            transfer: self.edit.clipboard.is_some() && matches!(self.location, Location::Folder(_)),
             trash: self.edit.can_trash
                 && self.edit.enabled
                 && (target.name.is_some() || !target.batch.is_empty()),
@@ -278,6 +291,7 @@ impl Pane {
 
     fn enabled(&self, action: Command, target: &Subject) -> bool {
         match action {
+            Command::Paste => self.edit.clipboard.as_ref().is_some_and(|c| c.available()),
             Command::Open => target.path.is_some() && (target.folder || self.opener.is_some()),
             Command::NewTab | Command::CopyPath => target.path.is_some(),
             Command::Reveal => target.path.is_some() && self.opener.is_some(),
@@ -352,6 +366,9 @@ impl Pane {
                 } else {
                     self.notice = Some("名稱含無法以 Unicode 表示的字元，無法複製".into());
                 }
+            }
+            Command::Copy | Command::Paste => {
+                cx.emit(super::copy::Transfer(action == Command::Paste))
             }
             Command::Trash => self.delete_selected(cx),
             Command::Create => self.create_folder(cx),

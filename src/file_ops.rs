@@ -1,10 +1,11 @@
 //! 新建與重新命名。介面送出請求前先取身分，實際異動時再以同一個控制代碼核對。
+pub mod clipboard;
 mod history;
 mod system;
 pub use history::{Action, Change, Failure, History};
 pub(crate) use history::{Batch, Prepared};
 use std::path::{Path, PathBuf};
-pub use system::Local;
+pub use system::{Local, copy};
 pub(crate) use system::{Receipt, Recycler, system_recycler};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

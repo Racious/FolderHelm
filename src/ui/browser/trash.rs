@@ -18,6 +18,12 @@ impl Pane {
         if self.selection_count() == 0 {
             return self.message("請先選取要移到資源回收筒的項目。", cx);
         }
+        let paths = self.transfer_paths(root);
+        if !paths.is_empty() {
+            cx.emit(Request::Prepare(paths))
+        }
+    }
+    pub(super) fn transfer_paths(&self, root: &std::path::Path) -> Vec<(PathBuf, bool)> {
         let mut paths = Vec::with_capacity(self.selection_count());
         for r in 0..self.listing.row_count() {
             if let Some(id) = self.listing.entry_index_at(r)
@@ -35,9 +41,7 @@ impl Pane {
                 .collect();
             paths.retain(|(p, _)| !p.ancestors().skip(1).any(|a| folders.contains(a)));
         }
-        if !paths.is_empty() {
-            cx.emit(Request::Prepare(paths))
-        }
+        paths
     }
     pub(super) fn trash_changed(&mut self, b: &Batch, origin: bool, cx: &mut Context<Self>) {
         use super::{operations::relative, selection::Saved};
@@ -154,7 +158,7 @@ pub(super) fn details(items: &[Prepared]) -> [String; 3] {
     ]
 }
 
-pub(super) fn describe(b: &Batch) -> String {
+pub(super) fn describe(b: &Batch, undo: bool) -> String {
     let mut msg = Vec::new();
     if !b.moved.is_empty() {
         let what = if b.moved.len() == 1 && b.failures.is_empty() {
@@ -164,6 +168,8 @@ pub(super) fn describe(b: &Batch) -> String {
         };
         msg.push(if b.restoring {
             format!("已還原{what}。")
+        } else if undo {
+            format!("已將{what}移到資源回收筒，按 Ctrl+Y 可重做。")
         } else {
             format!(
                 "{}將{what}移到資源回收筒，按 Ctrl+Z 可復原。",
@@ -177,16 +183,34 @@ pub(super) fn describe(b: &Batch) -> String {
             "{} 個未{verb}。『{}』，{}。",
             b.failures.len(),
             failure_name(&f.path),
-            f.reason
+            if b.restoring && matches!(f.reason, crate::file_ops::Error::Exists) {
+                "原位置已有同名項目，請先移走或改名後再試".to_owned()
+            } else {
+                f.reason.to_string()
+            }
         ));
         let lost = b.failures.iter().filter(|e| e.discarded).count();
+        if undo && !b.restoring {
+            if b.failures.len() > 1 {
+                msg.push(format!("另有 {} 項未移動。", b.failures.len() - 1));
+            }
+            if b.failures.iter().any(|e| {
+                e.discarded
+                    && !matches!(
+                        e.reason,
+                        crate::file_ops::Error::Missing | crate::file_ops::Error::Changed
+                    )
+            }) {
+                msg.push("無法回收的複本仍留在原處。".into());
+            }
+        }
         if lost > 0 {
             msg.push(format!("已移除 {lost} 項失效紀錄。"))
         }
     }
     if let Some(i) = &b.uncertain {
         msg.push(format!(
-            "『{}』已移到資源回收筒，但無法由 Ctrl+Z 復原。剩餘 {} 項未處理。",
+            "『{}』已移到資源回收筒，但無法透過操作紀錄還原。剩餘 {} 項未處理。",
             failure_name(&i.path),
             b.skipped
         ))
@@ -213,4 +237,27 @@ fn trash_ui_details() {
         discarded: false,
     });
     assert_eq!(details(&mixed)[1], "folder、other");
+}
+
+#[test]
+fn copy_failure_summary() {
+    let batch = Batch {
+        failures: (0..300)
+            .map(|i| Failure {
+                path: PathBuf::from(format!("copy-{i}")),
+                reason: crate::file_ops::Error::Invalid(if i == 0 {
+                    "容量不足"
+                } else {
+                    "次要原因"
+                }),
+                discarded: true,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let text = describe(&batch, true);
+    assert!(text.contains("『copy-0』，容量不足") && text.contains("另有 299 項"));
+    assert_eq!(text.matches("copy-").count(), 1);
+    assert!(!text.contains("次要原因"));
+    assert!(text.contains("仍留在原處") && text.contains("已移除 300 項"));
 }

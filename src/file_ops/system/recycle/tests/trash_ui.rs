@@ -437,3 +437,59 @@ fn restored_search(cx: &mut TestAppContext) {
     assert_eq!(parent.read_with(u.cx, |p, _| p.selection_count()), 2);
     assert_eq!(peer.read_with(u.cx, |p, _| p.listing().row_count()), 1);
 }
+
+#[gpui::test]
+fn copy_undo_next_operation(cx: &mut TestAppContext) {
+    use crate::file_ops::clipboard::{Clipboard, Data, put};
+    #[derive(Default)]
+    struct Board(std::sync::Mutex<Option<Data>>);
+    impl Clipboard for Board {
+        fn available(&self) -> bool {
+            true
+        }
+        fn read(&self) -> Result<Data, &'static str> {
+            self.0.lock().unwrap().take().ok_or("empty")
+        }
+        fn write(&self, data: Data) -> Result<(), &'static str> {
+            *self.0.lock().unwrap() = Some(data);
+            Ok(())
+        }
+    }
+    let mut u = open(cx, &[]);
+    let board = Arc::new(Board::default());
+    let src = u._temp.file("source");
+    put(board.as_ref(), &[src.path.clone()]).unwrap();
+    let mut bin = u._temp.bin();
+    bin.0.limit = Err(super::NO_BIN);
+    u.b.update(u.cx, |b, cx| {
+        b.set_clipboard(board, cx);
+        b.set_recycler(Arc::new(bin), cx)
+    });
+    u.press("ctrl-shift-n", false);
+    u.press("escape", false);
+    let folder = u.root.join("新增資料夾");
+    assert!(folder.exists());
+    u.press("ctrl-v", false);
+    let start = std::time::Instant::now();
+    while u.b.read_with(u.cx, |b, _| b.file_busy()) {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        u.cx.run_until_parked();
+    }
+    assert!(
+        u.notice().contains("無法復原") && !u.notice().contains("Ctrl+Z"),
+        "{}",
+        u.notice()
+    );
+    u.press("ctrl-z", false);
+    assert!(
+        u.notice().contains("仍留在原處") && u.notice().contains("找不到此磁碟"),
+        "{}",
+        u.notice()
+    );
+    assert!(folder.exists());
+    u.press("ctrl-z", false);
+    assert!(!folder.exists());
+    assert_eq!(fs::read(u.root.join("source")).unwrap(), b"original");
+    assert_eq!(fs::read(src.path).unwrap(), b"original");
+}

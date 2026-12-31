@@ -17,8 +17,10 @@ use std::{
 pub(super) struct Files {
     pub recycler: Option<Arc<dyn Recycler>>,
     pub ops: Option<Arc<dyn FileOps>>,
-    history: History,
-    busy: bool,
+    pub(super) history: History,
+    pub(super) busy: bool,
+    pub(super) clipboard: Option<Arc<dyn crate::file_ops::clipboard::Clipboard>>,
+    pub(super) job: Option<super::copy::Job>,
 }
 
 pub(super) struct Edit {
@@ -29,6 +31,7 @@ pub(super) struct Edit {
 
 pub(super) struct Editor {
     pub can_trash: bool,
+    pub clipboard: Option<Arc<dyn crate::file_ops::clipboard::Clipboard>>,
     pub trash_question: Option<Vec<Prepared>>,
     pub enabled: bool,
     pub input: Entity<TextInput>,
@@ -46,6 +49,7 @@ impl Editor {
         cx.subscribe_in(&input, window, Pane::on_name).detach();
         Self {
             can_trash: false,
+            clipboard: None,
             trash_question: None,
             enabled: false,
             input,
@@ -130,6 +134,11 @@ impl Pane {
             return false;
         }
         match (k.key.as_str(), shift) {
+            ("c" | "v", false) if self.edit.clipboard.is_some() => {
+                if !event.is_held {
+                    cx.emit(super::copy::Transfer(k.key == "v"))
+                }
+            }
             ("n", true) => {
                 if !event.is_held {
                     self.create_folder(cx)
@@ -469,7 +478,7 @@ impl Browser {
         let Some(ops) = self.files.ops.clone() else {
             return;
         };
-        if self.files.busy {
+        if self.files.busy || self.installing(cx) {
             source.update(cx, |p, cx| p.message("檔案操作進行中，請稍候。", cx));
             return;
         }
@@ -482,20 +491,35 @@ impl Browser {
         let progress = match &request {
             Request::Prepare(v) => Some(("檢查", v.len())),
             Request::Trash(v) => Some(("移到資源回收筒", v.len())),
-            Request::Run(Action::Undo) => {
-                self.files.history.trash_count(false).map(|n| ("還原", n))
+            Request::Run(action @ (Action::Undo | Action::Redo)) => {
+                let redo = matches!(action, Action::Redo);
+                self.files.history.trash_count(redo).map(|n| {
+                    (
+                        if self.files.history.restores(redo) {
+                            "還原"
+                        } else {
+                            "移到資源回收筒"
+                        },
+                        n,
+                    )
+                })
             }
-            Request::Run(Action::Redo) => self
-                .files
-                .history
-                .trash_count(true)
-                .map(|n| ("重新移到資源回收筒", n)),
             _ => None,
         };
         if let Some((verb, n)) = progress {
             source.update(cx, |p, cx| {
                 p.message(format!("正在{verb}，共 {n} 個項目…"), cx)
             });
+        }
+        if bin.is_none() && matches!(request, Request::Run(_)) && progress.is_some() {
+            if matches!(request, Request::Run(Action::Undo)) {
+                self.files.history.discard_unavailable_copy()
+            }
+            self.files.busy = false;
+            source.update(cx, |p, cx| {
+                p.message("無法使用資源回收筒，項目保留在原處。", cx)
+            });
+            return;
         }
         let mut history = std::mem::take(&mut self.files.history);
         cx.spawn(async move |owner, cx| {
@@ -572,7 +596,13 @@ impl Browser {
                                         cx,
                                     );
                                     if pane == recipient {
-                                        p.message(super::trash::describe(&batch), cx)
+                                        p.message(
+                                            super::trash::describe(
+                                                &batch,
+                                                matches!(request, Request::Run(Action::Undo)),
+                                            ),
+                                            cx,
+                                        )
                                     }
                                 });
                             }

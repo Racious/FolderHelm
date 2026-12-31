@@ -2,6 +2,7 @@
 
 mod confirm;
 mod context_menu;
+mod copy;
 mod grid;
 mod icons;
 mod marquee;

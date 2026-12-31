@@ -57,7 +57,7 @@ pub struct Browser {
     reveal_active: bool,
     places: Entity<Places>,
     /// 沒有更新功能的模式為 `None`，此時不顯示設定入口。
-    updater: Option<Entity<Updater>>,
+    pub(super) updater: Option<Entity<Updater>>,
     /// 預設為 `None`，不能開啟檔案；只有一般瀏覽才接上系統。
     opener: Option<Arc<dyn Opener>>,
     pub(super) textures: Textures,
@@ -79,17 +79,12 @@ impl Browser {
     ) -> Self {
         let places = cx.new(|_| Places::default());
         cx.observe(&places, |_, _, cx| cx.notify()).detach();
-        let loading = places.downgrade();
-        cx.spawn(async move |_, cx| {
-            let loaded = cx.background_spawn(async { paths::load_places() }).await;
-            loading
-                .update(cx, |places, cx| {
-                    *places = loaded;
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        let owner = cx.weak_entity();
+        window.on_window_should_close(cx, move |w, cx| {
+            owner
+                .update(cx, |this, cx| this.allow_close(w, cx))
+                .unwrap_or(true)
+        });
         cx.observe_window_bounds(window, |this, _, _| this.reveal_active = true)
             .detach();
         let mut this = Self {
@@ -110,6 +105,19 @@ impl Browser {
         this
     }
 
+    pub(crate) fn load_places(&self, cx: &mut Context<Self>) {
+        let loading = self.places.downgrade();
+        cx.spawn(async move |_, cx| {
+            let loaded = cx.background_spawn(async { paths::load_places() }).await;
+            loading
+                .update(cx, |places, cx| {
+                    *places = loaded;
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
     // ---- 分頁 ----
 
     /// 在最後新增分頁並切換過去；不沿用其他分頁的歷史、排序與搜尋。
@@ -119,8 +127,10 @@ impl Browser {
         let pane = cx.new(|cx| Pane::new(location, places, opener, window, cx));
         pane.update(cx, |p, _| {
             p.edit.enabled = self.files.ops.is_some();
+            p.edit.clipboard = self.files.clipboard.clone();
             p.edit.can_trash = self.files.recycler.is_some();
         });
+        cx.subscribe_in(&pane, window, Self::transfer).detach();
         cx.subscribe(&pane, Self::request).detach();
         cx.subscribe_in(
             &pane,
@@ -398,91 +408,99 @@ impl Render for Browser {
         if !(self.window_hovered)(window) {
             self.pane().update(cx, Pane::leave_preview_window);
         }
+        let dialog = self.transfer_dialog(window, cx);
         let strip = self.render_strip(window, cx).into_any_element();
         self.reveal_active = false;
         // 焦點所在的元件消失時，按鍵只會送到最外層，因此共用操作都在這裡接收。
-        div()
-            .key_context("Browser")
-            .on_modifiers_changed(
-                cx.listener(|this, _, _, cx| this.pane().update(cx, Pane::stop_preview)),
-            )
-            .on_action(
-                cx.listener(|this, _: &GoBack, _, cx| {
+        // 詢問框與背景為同層，焦點在詢問框時不會經過 Browser 的快捷鍵。
+        let background =
+            div()
+                .key_context("Browser")
+                .on_modifiers_changed(
+                    cx.listener(|this, _, _, cx| this.pane().update(cx, Pane::stop_preview)),
+                )
+                .on_action(cx.listener(|this, _: &GoBack, _, cx| {
                     this.pane().clone().update(cx, Pane::go_back)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &GoForward, _, cx| {
-                this.pane().clone().update(cx, Pane::go_forward)
-            }))
-            .on_action(
-                cx.listener(|this, _: &GoUp, _, cx| this.pane().clone().update(cx, Pane::go_up)),
-            )
-            .on_action(
-                cx.listener(|this, _: &Reload, _, cx| this.pane().clone().update(cx, Pane::reload)),
-            )
-            .on_action(cx.listener(|this, _: &FocusPath, window, cx| {
-                if this.leave_name(false, window, cx) {
-                    return;
-                }
-                this.pane()
-                    .clone()
-                    .update(cx, |pane, cx| pane.edit_path(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
-                if this.leave_name(false, window, cx) {
-                    return;
-                }
-                let input = this.pane().read(cx).filter_input().focus_handle(cx);
-                window.focus(&input, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
-            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &CloseTab, window, cx| {
-                    this.close_tab(this.active, window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                if !this.leave_name(true, window, cx) {
-                    window.focus_next(cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
-                if !this.leave_name(true, window, cx) {
-                    window.focus_prev(cx)
-                }
-            }))
-            .on_mouse_move(cx.listener(|this, event, window, cx| {
-                this.pane()
-                    .clone()
-                    .update(cx, |pane, cx| pane.on_mouse_move(event, window, cx))
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                }))
+                .on_action(cx.listener(|this, _: &GoForward, _, cx| {
+                    this.pane().clone().update(cx, Pane::go_forward)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &GoUp, _, cx| {
+                        this.pane().clone().update(cx, Pane::go_up)
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &Reload, _, cx| {
+                    this.pane().clone().update(cx, Pane::reload)
+                }))
+                .on_action(cx.listener(|this, _: &FocusPath, window, cx| {
+                    if this.leave_name(false, window, cx) {
+                        return;
+                    }
                     this.pane()
                         .clone()
-                        .update(cx, |pane, _| pane.scrollbar_grab = None)
-                }),
-            )
+                        .update(cx, |pane, cx| pane.edit_path(window, cx))
+                }))
+                .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                    if this.leave_name(false, window, cx) {
+                        return;
+                    }
+                    let input = this.pane().read(cx).filter_input().focus_handle(cx);
+                    window.focus(&input, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
+                .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+                .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                    this.close_tab(this.active, window, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                    this.cycle_tab(false, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                    if !this.leave_name(true, window, cx) {
+                        window.focus_next(cx)
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                    if !this.leave_name(true, window, cx) {
+                        window.focus_prev(cx)
+                    }
+                }))
+                .on_mouse_move(cx.listener(|this, event, window, cx| {
+                    this.pane()
+                        .clone()
+                        .update(cx, |pane, cx| pane.on_mouse_move(event, window, cx))
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        this.pane()
+                            .clone()
+                            .update(cx, |pane, _| pane.scrollbar_grab = None)
+                    }),
+                )
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(theme::page())
+                .font_family(theme::FONT)
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(theme::text())
+                .child(strip)
+                .child(div().flex_1().min_h_0().child(self.pane().clone()))
+                .children(self.pane().read(cx).render_preview(window))
+                .child(self.preview_events())
+                .child(self.track_textures(cx))
+                .children(self.transfer_progress(cx));
+        div()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::page())
             .font_family(theme::FONT)
-            .text_size(px(13.))
-            .line_height(px(20.))
             .text_color(theme::text())
-            .child(strip)
-            .child(div().flex_1().min_h_0().child(self.pane().clone()))
-            .children(self.pane().read(cx).render_preview(window))
-            .child(self.preview_events())
-            .child(self.track_textures(cx))
+            .child(background)
+            .children(dialog)
     }
 }

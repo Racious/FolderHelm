@@ -81,6 +81,9 @@ impl Updater {
 
     /// 開始更新到使用者看到的這一版。已有工作時不做任何事。
     pub fn install(&mut self, release: Release, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Ok(browser) = self.main.read(cx) {
+            browser.check_install()?
+        }
         if self.is_installing() || self.saving || self.closing {
             return Ok(());
         }

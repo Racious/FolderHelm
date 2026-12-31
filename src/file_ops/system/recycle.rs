@@ -21,6 +21,7 @@ pub(crate) struct Receipt {
 }
 
 pub(crate) trait Recycler: Send + Sync {
+    fn check_volume(&self, item: &Item) -> Result<()>;
     fn inspect(&self, path: &Path, folder: bool) -> Result<Item>;
     fn notify(&self);
     fn recycle(&self, item: &Item) -> Result<Receipt>;
@@ -259,7 +260,40 @@ fn vacant(path: &Path) -> Result<()> {
     }
 }
 
+struct CheckedBin {
+    path: PathBuf,
+    limit: u64,
+    _parents: Vec<File>,
+    _directory: File,
+}
+impl<E: Environment> Bin<E> {
+    fn checked_bin(&self, original: &Path, id: Key) -> Result<CheckedBin> {
+        let root = original.ancestors().last().ok_or(UNSAFE_NAME)?;
+        let bin = exact(&self.0.location(root)?)?;
+        let _bin_lock = parents(&bin).map_err(|e| if e == Error::Missing { NO_BIN } else { e })?;
+        let directory = open(
+            &bin,
+            (FILE_LIST_DIRECTORY | windows::Win32::Storage::FileSystem::READ_CONTROL).0,
+        )?;
+        let bin_key = key(&directory, true)?;
+        if bin_key.0 != id.0 || bin_key == id {
+            return Err(Error::Protected);
+        }
+        self.0.authorize(&directory)?;
+        let limit = self.0.limit(root)?;
+        Ok(CheckedBin {
+            path: bin,
+            limit,
+            _parents: _bin_lock,
+            _directory: directory,
+        })
+    }
+}
 impl<E: Environment> Recycler for Bin<E> {
+    fn check_volume(&self, item: &Item) -> Result<()> {
+        self.checked_bin(&ordinary(&item.path)?, item.key)
+            .map(|_| ())
+    }
     fn inspect(&self, path: &Path, folder: bool) -> Result<Item> {
         preflight(&self.0, path)?;
         Local.inspect(path, folder)
@@ -270,19 +304,9 @@ impl<E: Environment> Recycler for Bin<E> {
     fn recycle(&self, item: &Item) -> Result<Receipt> {
         let original = preflight(&self.0, &item.path)?;
         let source = checked(&item.path, item.folder, Some(item.key))?;
-        let root = original.ancestors().last().ok_or(UNSAFE_NAME)?;
-        let bin = exact(&self.0.location(root)?)?;
-        let _bin_lock = parents(&bin).map_err(|e| if e == Error::Missing { NO_BIN } else { e })?;
-        let directory = open(
-            &bin,
-            (FILE_LIST_DIRECTORY | windows::Win32::Storage::FileSystem::READ_CONTROL).0,
-        )?;
-        let bin_key = key(&directory, true)?;
-        if bin_key.0 != source.id.0 || bin_key == source.id {
-            return Err(Error::Protected);
-        }
-        self.0.authorize(&directory)?;
-        let limit = self.0.limit(root)?;
+        let checked_bin = self.checked_bin(&original, source.id)?;
+        let bin = &checked_bin.path;
+        let limit = checked_bin.limit;
         let size = size_under(&self.0, &exact(&item.path)?, &source.file, limit)?;
         #[cfg(test)]
         self.0.at("checked")?;

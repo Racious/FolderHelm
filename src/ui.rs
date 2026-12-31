@@ -117,7 +117,11 @@ fn open_browser(
     cx: &mut App,
 ) -> anyhow::Result<WindowHandle<browser::Browser>> {
     open_window("FolderHelm", size(px(1180.), px(760.)), cx, |window, cx| {
-        cx.new(|cx| browser::Browser::new(location, window, cx))
+        cx.new(|cx| {
+            let b = browser::Browser::new(location, window, cx);
+            b.load_places(cx);
+            b
+        })
     })
 }
 
@@ -134,7 +138,11 @@ pub fn launch(launch: Launch, cx: &mut App) -> anyhow::Result<()> {
                     window.update(cx, |browser, _, cx| {
                         browser.set_opener(open::system(), cx);
                         browser.set_file_ops(std::sync::Arc::new(crate::file_ops::Local), cx);
-                        browser.set_recycler(crate::file_ops::system_recycler(), cx)
+                        browser.set_recycler(crate::file_ops::system_recycler(), cx);
+                        browser.set_clipboard(
+                            std::sync::Arc::new(crate::file_ops::clipboard::System),
+                            cx,
+                        )
                     })?;
                     // 已領取上一次的結果，也確認沒有更新正在進行。在背景執行，不等待。
                     cleanup::start();

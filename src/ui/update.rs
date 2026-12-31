@@ -91,6 +91,7 @@ impl UpdateServices {
 }
 
 pub struct Updater {
+    main: WindowHandle<Browser>,
     services: UpdateServices,
     state: CheckState,
     check_task: Task<()>,
@@ -118,6 +119,7 @@ pub fn attach(
     cx: &mut App,
 ) -> anyhow::Result<Entity<Updater>> {
     let updater = cx.new(|_| Updater {
+        main,
         services,
         state: CheckState::default(),
         check_task: Task::ready(()),

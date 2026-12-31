@@ -541,3 +541,170 @@ fn recycle_history_stop_and_discard() {
 }
 
 mod trash_ui;
+
+#[test]
+fn recycle_history_copy() {
+    let t = Temp::new();
+    let bin = t.bin();
+    let mut h = History::default();
+    let folder = h
+        .perform(&Local, Action::Create(t.0.clone()))
+        .unwrap()
+        .after
+        .unwrap();
+    let a = t.file("a");
+    let b = t.file("b");
+    h.copied(vec![a.clone(), b.clone()]);
+    assert!(!h.restores(false));
+    let locked = super::open(&a.path, FILE_GENERIC_READ.0).unwrap();
+    let r = h.replay_trash(&bin, false).unwrap();
+    assert_eq!((r.moved.len(), r.failures.len()), (1, 1));
+    assert!(!r.restoring);
+    drop(locked);
+    assert_eq!(h.replay_trash(&bin, false).unwrap().moved.len(), 1);
+    h.copied(vec![]);
+    assert_eq!(h.trash_count(true), Some(2));
+    h.perform(&Local, Action::Undo).unwrap();
+    assert!(!folder.path.exists());
+    h.perform(&Local, Action::Redo).unwrap();
+    assert!(h.restores(true));
+    fs::write(&a.path, b"other").unwrap();
+    let r = h.replay_trash(&bin, true).unwrap();
+    assert!(r.restoring && r.redo);
+    assert_eq!(r.failures[0].reason, Error::Exists);
+    assert_eq!(fs::read(&a.path).unwrap(), b"other");
+    fs::rename(&a.path, t.0.join("other")).unwrap();
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+    assert_eq!(h.trash_count(false), Some(2));
+    let renamed = h
+        .perform(
+            &Local,
+            Action::Rename {
+                item: Local.inspect(&a.path, false).unwrap(),
+                name: "renamed".into(),
+                initial: false,
+            },
+        )
+        .unwrap()
+        .after
+        .unwrap();
+    assert_eq!(h.trash(&bin, vec![Ok(renamed)]).moved.len(), 1);
+    assert!(h.replay_trash(&bin, false).unwrap().restoring);
+    h.perform(&Local, Action::Undo).unwrap();
+    assert_eq!(h.replay_trash(&bin, false).unwrap().moved.len(), 2);
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 2);
+    h.perform(&Local, Action::Redo).unwrap();
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+    assert_eq!(fs::read(&b.path).unwrap(), b"original");
+}
+
+#[test]
+fn recycle_history_copy_folder() {
+    let t = Temp::new();
+    let bin = t.bin();
+    let mut h = History::default();
+    let folder = Local.create(&t.0, "copied").unwrap();
+    h.copied(vec![folder.clone()]);
+    let child = folder.path.join("later");
+    fs::write(&child, b"keep").unwrap();
+    let mut absent = t.bin();
+    absent.0.limit = Err(NO_BIN);
+    assert_eq!(
+        h.replay_trash(&absent, false).unwrap().failures[0].reason,
+        NO_BIN
+    );
+    assert_eq!(fs::read(&child).unwrap(), b"keep");
+    assert!(h.replay_trash(&bin, false).is_none());
+    // 永久失敗的紀錄已移除，另建一筆測試有回收筒時的往返。
+    h.copied(vec![folder.clone()]);
+    assert_eq!(h.replay_trash(&bin, false).unwrap().moved.len(), 1);
+    assert!(!folder.path.exists());
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+    assert_eq!(fs::read(&child).unwrap(), b"keep");
+}
+
+#[test]
+fn copy_undo_policy() {
+    let t = Temp::new();
+    let mut bin = t.bin();
+    let a = t.file("copy");
+    assert_eq!(bin.check_volume(&a), Ok(()));
+    for reason in [
+        NO_BIN,
+        Error::Protected,
+        Error::Link,
+        Error::RecycleSettings,
+        Error::Missing,
+        Error::Changed,
+        Error::Busy,
+        Error::Denied,
+        Error::Offline,
+        Error::FolderRenameDenied,
+        Error::Other("retry".into()),
+    ] {
+        let retry = matches!(
+            reason,
+            Error::Busy
+                | Error::Denied
+                | Error::Offline
+                | Error::FolderRenameDenied
+                | Error::Other(_)
+        );
+        let mut h = History::default();
+        let earlier = h
+            .perform(&Local, Action::Create(t.0.clone()))
+            .unwrap()
+            .after
+            .unwrap();
+        h.copied(vec![a.clone()]);
+        bin.0.limit = Err(reason.clone());
+        assert_eq!(bin.check_volume(&a), Err(reason.clone()));
+        let result = h.replay_trash(&bin, false).unwrap();
+        assert_eq!(result.failures[0].reason, reason);
+        assert_eq!(result.failures[0].discarded, !retry);
+        assert_eq!(fs::read(&a.path).unwrap(), b"original");
+        if retry {
+            assert_eq!(h.trash_count(false), Some(1));
+            bin.0.limit = Ok(100);
+            assert_eq!(h.replay_trash(&bin, false).unwrap().moved.len(), 1);
+            assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+            // 還原後可再復原，下一個案例獨立驗證。
+        } else {
+            assert_eq!(h.trash_count(false), None);
+            h.perform(&Local, Action::Undo).unwrap();
+            assert!(!earlier.path.exists());
+        }
+    }
+}
+#[test]
+fn copy_undo_mixed() {
+    let t = Temp::new();
+    let mut bin = t.bin();
+    let mut h = History::default();
+    let earlier = h
+        .perform(&Local, Action::Create(t.0.clone()))
+        .unwrap()
+        .after
+        .unwrap();
+    let big = t.file("large");
+    let small = t.file("small");
+    fs::write(&big.path, [4; 110]).unwrap();
+    h.copied(vec![big.clone(), small.clone()]);
+    let batch = h.replay_trash(&bin, false).unwrap();
+    assert_eq!(batch.failures[0].reason, TOO_LARGE);
+    assert!(batch.failures[0].discarded);
+    assert_eq!(batch.moved.len(), 1);
+    assert_eq!(fs::read(&big.path).unwrap(), [4; 110]);
+    assert!(!small.path.exists());
+    h.perform(&Local, Action::Undo).unwrap();
+    assert!(!earlier.path.exists());
+    h.perform(&Local, Action::Redo).unwrap();
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+    assert_eq!(fs::read(&small.path).unwrap(), b"original");
+    let mut h = History::default();
+    h.trash(&bin, vec![Ok(Local.inspect(&small.path, false).unwrap())]);
+    h.replay_trash(&bin, false).unwrap();
+    bin.0.limit = Err(NO_BIN);
+    assert!(!h.replay_trash(&bin, true).unwrap().failures[0].discarded);
+    assert_eq!(h.trash_count(true), Some(1));
+}

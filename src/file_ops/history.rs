@@ -224,6 +224,30 @@ impl History {
 }
 
 impl History {
+    /// 複本已在原位，第一次復原要移入。刪除紀錄則從回收筒還原。
+    pub(crate) fn copied(&mut self, items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
+        self.next += 1;
+        self.redo.clear();
+        Self::put(
+            &mut self.undo,
+            self.next,
+            items.into_iter().map(Entry::Ready).collect(),
+        );
+    }
+
+    pub(crate) fn discard_unavailable_copy(&mut self) {
+        if self.trash_count(false).is_some() && !self.restores(false) {
+            self.undo.pop();
+        }
+    }
+    pub(crate) fn restores(&self, redo: bool) -> bool {
+        let stack = if redo { &self.redo } else { &self.undo };
+        matches!(stack.last(),Some(Record::Trash(_,v)) if matches!(v.first(),Some(Entry::Stored(_))))
+    }
+
     pub(crate) fn trash_count(&self, redo: bool) -> Option<usize> {
         match if redo {
             self.redo.last()
@@ -279,7 +303,7 @@ impl History {
         replay: Option<bool>,
     ) -> Batch {
         let mut report = Batch {
-            restoring: replay == Some(false),
+            restoring: matches!(items.first(), Some(Ok(Entry::Stored(_)))),
             redo: replay == Some(true),
             ..Default::default()
         };
@@ -322,8 +346,18 @@ impl History {
                 }
                 Err(Error::UnverifiedMove) => report.uncertain = Some(original.clone()),
                 Err(reason) => {
-                    let discarded =
-                        replay.is_some() && matches!(reason, Error::Missing | Error::Changed);
+                    // 只有復原複本會在 Undo 方向移入回收筒。
+                    let undo_copy = replay == Some(false) && matches!(entry, Entry::Ready(_));
+                    let discarded = (replay.is_some()
+                        && matches!(reason, Error::Missing | Error::Changed))
+                        || (undo_copy
+                            && matches!(
+                                reason,
+                                Error::Invalid(_)
+                                    | Error::Protected
+                                    | Error::Link
+                                    | Error::RecycleSettings
+                            ));
                     let reason = if report.restoring && discarded {
                         Error::Invalid("找不到原本的回收項目，可能已被還原、替換或清除")
                     } else {
@@ -346,7 +380,8 @@ impl History {
         if replay.is_none() && !completed.is_empty() {
             self.redo.clear()
         }
-        let (from, to) = if report.restoring {
+        // 堆疊方向依 Undo/Redo，與實際移入或還原的方向獨立。
+        let (from, to) = if replay == Some(false) {
             (&mut self.undo, &mut self.redo)
         } else {
             (&mut self.redo, &mut self.undo)
