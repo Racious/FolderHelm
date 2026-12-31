@@ -325,3 +325,280 @@ fn sibling_files() {
         );
     }
 }
+
+const ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3";
+/// 附加在檔名文字之後，不用 join，避免單一字母的檔名被當成磁碟代號。
+fn stream(path: &Path, name: &str) -> PathBuf {
+    let mut full = path.as_os_str().to_owned();
+    full.push(format!(":{name}"));
+    full.into()
+}
+/// 由系統列出全部串流，再逐一讀出原始位元組。
+fn streams(path: &Path) -> Vec<(String, i64, Vec<u8>)> {
+    use windows::{
+        Win32::{
+            Foundation::ERROR_HANDLE_EOF,
+            Storage::FileSystem::{
+                FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+                WIN32_FIND_STREAM_DATA,
+            },
+        },
+        core::HSTRING,
+    };
+    let mut found = vec![];
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let out = (&raw mut data).cast();
+    // SAFETY: 名稱與輸出結構在列舉期間有效，搜尋控制代碼只關閉一次。
+    unsafe {
+        let search =
+            FindFirstStreamW(&HSTRING::from(path), FindStreamInfoStandard, out, None).unwrap();
+        loop {
+            let end = data.cStreamName.iter().position(|&u| u == 0).unwrap();
+            found.push((
+                String::from_utf16(&data.cStreamName[..end]).unwrap(),
+                data.StreamSize,
+            ));
+            if let Err(e) = FindNextStreamW(search, out) {
+                assert_eq!(e.code(), ERROR_HANDLE_EOF.to_hresult());
+                break;
+            }
+        }
+        FindClose(search).unwrap();
+    }
+    let mut all: Vec<_> = found
+        .into_iter()
+        .map(|(name, size)| {
+            let mut full = path.as_os_str().to_owned();
+            full.push(&name);
+            (name, size, fs::read(full).unwrap())
+        })
+        .collect();
+    all.sort();
+    all
+}
+/// 依事先定義的資料組成預期結果，不從來源讀取。
+fn expected(main: &[u8], named: &[(&str, &[u8])]) -> Vec<(String, i64, Vec<u8>)> {
+    let mut all = vec![("::$DATA".to_owned(), main.len() as i64, main.to_vec())];
+    all.extend(
+        named
+            .iter()
+            .map(|(n, d)| (format!(":{n}:$DATA"), d.len() as i64, d.to_vec())),
+    );
+    all.sort();
+    all
+}
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect()
+}
+#[test]
+fn downloaded_file_keeps_its_zone() {
+    let t = Temp::new();
+    let d = t.0.join("to");
+    fs::create_dir(&d).unwrap();
+    let plain = t.0.join("plain.txt");
+    let download = t.0.join("download.txt");
+    fs::write(&plain, b"plain").unwrap();
+    fs::write(&download, b"content").unwrap();
+    fs::write(stream(&download, "Zone.Identifier"), ZONE).unwrap();
+    let r = run(vec![plain.clone(), download.clone()], &d, |_| true);
+    println!("failures={:?}", r.failures);
+    println!("source={:?}", streams(&download));
+    println!("dest={:?}", names(&d));
+    let marked = expected(b"content", &[("Zone.Identifier", ZONE)]);
+    assert_eq!(streams(&d.join("plain.txt")), expected(b"plain", &[]));
+    assert_eq!(streams(&download), marked, "來源不變");
+    assert!(r.failures.is_empty() && !r.possible_partial, "{r:?}");
+    assert_eq!(r.created.len(), 2);
+    assert_eq!(streams(&d.join("download.txt")), marked);
+    assert_eq!(names(&d).len(), 2);
+}
+/// 含空串流、中文名稱、二進位，以及超過多個區塊的串流。
+fn many() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("Zone.Identifier", ZONE.to_vec()),
+        ("空的", vec![]),
+        ("中文📎", (0..=255).collect()),
+        (
+            "large",
+            (0..3 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect(),
+        ),
+    ]
+}
+fn write_streams(path: &Path, main: &[u8], named: &[(&'static str, Vec<u8>)]) {
+    fs::write(path, main).unwrap();
+    for (name, data) in named {
+        fs::write(stream(path, name), data).unwrap();
+    }
+}
+fn expect(main: &[u8], named: &[(&'static str, Vec<u8>)]) -> Vec<(String, i64, Vec<u8>)> {
+    let named: Vec<_> = named.iter().map(|(n, d)| (*n, d.as_slice())).collect();
+    expected(main, &named)
+}
+fn set_readonly(path: &Path, on: bool) {
+    let mut p = fs::metadata(path).unwrap().permissions();
+    p.set_readonly(on);
+    fs::set_permissions(path, p).unwrap();
+}
+#[test]
+fn named_streams_in_files_and_folders() {
+    let t = Temp::new();
+    let d = t.0.join("to");
+    let folder = t.0.join("資料夾");
+    let inner = folder.join("內層");
+    fs::create_dir(&d).unwrap();
+    fs::create_dir_all(&inner).unwrap();
+    let all = many();
+    let zone = all[..1].to_vec();
+    let empty = t.0.join("空主檔");
+    let locked = folder.join("唯讀.bin");
+    write_streams(&empty, b"", &zone);
+    write_streams(&locked, b"main", &all);
+    write_streams(&inner.join("a"), b"deep", &zone);
+    fs::write(inner.join("無串流"), b"plain").unwrap();
+    set_readonly(&locked, true);
+    let time = fs::metadata(&locked).unwrap().modified().unwrap();
+    let r = run(vec![empty.clone(), folder.clone()], &d, |_| true);
+    assert!(r.failures.is_empty() && !r.possible_partial, "{r:?}");
+    assert_eq!((r.created.len(), r.incomplete), (2, 0));
+    let copied = d.join("資料夾");
+    for (from, to, want) in [
+        (empty, d.join("空主檔"), expect(b"", &zone)),
+        (
+            locked.clone(),
+            copied.join("唯讀.bin"),
+            expect(b"main", &all),
+        ),
+        (
+            inner.join("a"),
+            copied.join("內層/a"),
+            expect(b"deep", &zone),
+        ),
+        (
+            inner.join("無串流"),
+            copied.join("內層/無串流"),
+            expect(b"plain", &[]),
+        ),
+    ] {
+        assert!(streams(&from) == want, "來源 {from:?}");
+        assert!(streams(&to) == want, "目的 {to:?}");
+    }
+    let m = fs::metadata(copied.join("唯讀.bin")).unwrap();
+    assert!(m.permissions().readonly() && m.modified().unwrap() == time);
+    assert_eq!(names(&copied).len(), 2);
+    assert_eq!(names(&copied.join("內層")).len(), 2);
+    for p in [locked, copied.join("唯讀.bin")] {
+        set_readonly(&p, false);
+    }
+}
+#[test]
+fn named_streams_never_overwrite() {
+    let t = Temp::new();
+    let d = t.0.join("to");
+    fs::create_dir(&d).unwrap();
+    let a = t.0.join("file.txt");
+    let zone = many()[..1].to_vec();
+    let old = vec![("old", b"keep".to_vec())];
+    write_streams(&a, b"new", &zone);
+    write_streams(&d.join("file.txt"), b"existing", &old);
+    let r = copy(
+        vec![a.clone()],
+        &d,
+        &mut Watch(|_: &Progress| true, Choice::Skip),
+    );
+    assert!(r.created.is_empty());
+    assert_eq!(names(&d).len(), 1);
+    let r = run(vec![a.clone()], &d, |_| true);
+    assert!(r.failures.is_empty(), "{r:?}");
+    assert_eq!(streams(&d.join("file.txt")), expect(b"existing", &old));
+    assert_eq!(streams(&d.join("file - 複製.txt")), expect(b"new", &zone));
+    assert_eq!(streams(&a), expect(b"new", &zone));
+}
+/// 在每一個回呼點取消，都不能留下暫存檔或不完整的複本。
+#[test]
+fn cancel_with_named_streams() {
+    let t = Temp::new();
+    let a = t.0.join("file.txt");
+    let all = many();
+    write_streams(&a, b"main", &all);
+    let want = expect(b"main", &all);
+    let mut cancelled = 0;
+    for stop in 0.. {
+        let d = t.0.join(format!("to{stop}"));
+        fs::create_dir(&d).unwrap();
+        let mut left = stop;
+        let r = run(vec![a.clone()], &d, |_| {
+            left -= 1;
+            left >= 0
+        });
+        assert!(streams(&a) == want);
+        if !r.cancelled {
+            assert!(r.failures.is_empty(), "{r:?}");
+            assert!(streams(&d.join("file.txt")) == want);
+            break;
+        }
+        assert!(r.created.is_empty() && !r.possible_partial, "{stop} {r:?}");
+        assert!(names(&d).is_empty(), "{stop}");
+        cancelled += 1;
+    }
+    // 五個串流都至少經過開始與結束。
+    assert!(cancelled >= 10, "{cancelled}");
+}
+/// 在每一個回呼點嘗試移開暫存檔，並在原位置放入別人的檔案。
+#[test]
+fn a_replaced_partial_is_never_accepted_or_deleted() {
+    let t = Temp::new();
+    let a = t.0.join("file.txt");
+    let zone = many()[..2].to_vec();
+    write_streams(&a, b"main", &zone);
+    let want = expect(b"main", &zone);
+    let (mut replaced, mut refused) = (0, 0);
+    for cancel in [false, true] {
+        for at in 0.. {
+            let d = t.0.join(format!("to{cancel}{at}"));
+            let aside = t.0.join(format!("aside{cancel}{at}"));
+            fs::create_dir(&d).unwrap();
+            let mut calls = 0;
+            let mut swapped = None;
+            let r = run(vec![a.clone()], &d, |_| {
+                calls += 1;
+                if calls != at + 1 {
+                    return true;
+                }
+                let Some(name) = names(&d).pop() else {
+                    return true;
+                };
+                let partial = d.join(name);
+                match fs::rename(&partial, &aside) {
+                    Ok(()) => {
+                        fs::write(&partial, b"someone else").unwrap();
+                        swapped = Some(partial);
+                    }
+                    Err(e) => {
+                        assert!(matches!(e.raw_os_error(), Some(5 | 32)), "{e}");
+                        refused += 1;
+                    }
+                }
+                !cancel
+            });
+            assert!(streams(&a) == want, "來源不變");
+            if let Some(partial) = swapped {
+                replaced += 1;
+                assert!(r.created.is_empty(), "{cancel} {at} {r:?}");
+                assert_eq!(fs::read(partial).unwrap(), b"someone else");
+                assert!(r.possible_partial, "{cancel} {at} {r:?}");
+            } else if r.created.len() == 1 {
+                assert!(streams(&d.join("file.txt")) == want);
+            } else {
+                assert!(r.cancelled && names(&d).is_empty(), "{r:?}");
+            }
+            if calls <= at {
+                break;
+            }
+        }
+    }
+    println!("replaced={replaced} refused={refused}");
+    assert!(replaced + refused > 0);
+}

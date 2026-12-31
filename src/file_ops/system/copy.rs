@@ -475,13 +475,62 @@ fn callback_file(h: HANDLE) -> Result<File> {
     let borrowed = unsafe { BorrowedHandle::borrow_raw(h.0) };
     Ok(File::from(borrowed.try_clone_to_owned()?))
 }
+/// CopyFile2 從第二個串流起，目的端的控制代碼沒有讀取屬性的權限，無法核對完整身分。
+/// ReOpenFile 由系統已開啟的檔案取得權限，不再解讀路徑，因此仍是正在寫入的那個檔案。
+fn readable(stream: &File) -> Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    // SAFETY: 控制代碼在借用期間有效，成功時接管新的控制代碼並只關閉一次。
+    unsafe {
+        let handle = ReOpenFile(
+            HANDLE(stream.as_raw_handle()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .map_err(win)?;
+        Ok(File::from_raw_handle(handle.0))
+    }
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Handle {
+    Source,
+    Destination,
+    Readable,
+}
+#[cfg(test)]
+thread_local! {
+    /// 在指定串流以另一個檔案取代控制代碼。None 代表無法取得。
+    static SUBSTITUTE: std::cell::RefCell<Option<(u32, Handle, Option<File>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn substitute(stream: u32, handle: Handle, real: Result<File>) -> Result<File> {
+    SUBSTITUTE.with_borrow(|s| match s {
+        Some((n, which, file)) if (*n, *which) == (stream, handle) => match file {
+            Some(f) => Ok(f.try_clone()?),
+            None => Err(Error::Denied),
+        },
+        _ => real,
+    })
+}
 impl Transfer<'_, '_> {
     fn message(&mut self, msg: &COPYFILE2_MESSAGE) -> Result<()> {
         match msg.Type {
             COPYFILE2_CALLBACK_STREAM_STARTED => {
                 // SAFETY: 僅讀取訊息類型對應的 union 成員。
                 let s = unsafe { msg.Info.StreamStarted };
-                let destination = callback_file(s.hDestinationFile)?;
+                let destination = callback_file(s.hDestinationFile);
+                #[cfg(test)]
+                let destination = substitute(s.dwStreamNumber, Handle::Destination, destination);
+                let mut destination = destination?;
+                // 主內容仍直接核對。非 NTFS 在主內容時已保留控制代碼，沿用原本的規則。
+                if self.dest.is_some() && self.held.is_none() {
+                    let reopened = readable(&destination);
+                    #[cfg(test)]
+                    let reopened = substitute(s.dwStreamNumber, Handle::Readable, reopened);
+                    destination = reopened?;
+                }
                 let k = key(&destination, false)?;
                 if let Some(prev) = self.dest {
                     let prior = self.held.as_ref().map(file_details).transpose()?.flatten();
@@ -492,7 +541,10 @@ impl Transfer<'_, '_> {
                     self.held = Some(destination)
                 }
                 self.dest = Some(k);
-                let source = callback_file(s.hSourceFile)?;
+                let source = callback_file(s.hSourceFile);
+                #[cfg(test)]
+                let source = substitute(s.dwStreamNumber, Handle::Source, source);
+                let source = source?;
                 let current = key(&source, false)?;
                 identity::compare(
                     self.source.key,

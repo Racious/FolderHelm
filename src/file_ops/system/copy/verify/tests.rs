@@ -1064,3 +1064,128 @@ fn mapped_writes_before_confirmation_are_found() {
         }
     });
 }
+
+const ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3";
+
+/// 複製之前就帶有串流，經正式寫入後直接核對，途中不補寫任何串流。
+#[test]
+fn streams_copied_by_the_real_path_pass_verification() {
+    let case = Case::new();
+    let single = case.from("download.txt");
+    let inner = case.from("d").join("sub").join("空主檔");
+    fs::create_dir_all(inner.parent().unwrap()).unwrap();
+    fs::write(&single, "content").unwrap();
+    fs::write(&inner, "").unwrap();
+    for path in [&single, &inner] {
+        fs::write(ads(path, "Zone.Identifier"), ZONE).unwrap();
+        fs::write(ads(path, "大串流"), pattern(CHUNK * 2 + 7)).unwrap();
+    }
+    set_attrs(&single, FILE_ATTRIBUTE_READONLY);
+    for (name, size) in [("download.txt", 7), ("d", 0)] {
+        let copied = case.copy(name);
+        let before = case.picture();
+        let mut total = 0;
+        let (evidence, protection) = verify(&copied, &case.volumes(), &mut |s| {
+            total = s.total;
+            true
+        })
+        .unwrap();
+        assert_eq!(total, (size + ZONE.len() + CHUNK * 2 + 7) as u64);
+        drop(protection);
+        drop(evidence.recheck(&mut |_| true).unwrap());
+        assert_eq!(case.picture(), before);
+    }
+    for path in [
+        case.to("download.txt"),
+        case.to("d").join("sub").join("空主檔"),
+    ] {
+        assert_eq!(fs::read(ads(&path, "Zone.Identifier")).unwrap(), ZONE);
+    }
+}
+
+/// 注入：指定串流的控制代碼換成另一個檔案，或無法取得。其餘皆為實際複製。
+#[test]
+fn unconfirmed_stream_handles_abort_the_copy() {
+    let zone = "Zone.Identifier";
+    let every = [
+        (1, Handle::Source),
+        (1, Handle::Destination),
+        (2, Handle::Source),
+        (2, Handle::Destination),
+        (2, Handle::Readable),
+        (3, Handle::Source),
+        (3, Handle::Destination),
+        (3, Handle::Readable),
+    ];
+    for (stream, handle) in every {
+        for swap in [false, true] {
+            let what = format!("#{stream} {handle:?} swap={swap}");
+            let case = Case::new();
+            // 替身的內容、串流、大小與修改時間都和來源相同，只有身分不同。
+            let decoy = case.0.join("decoy");
+            fs::write(case.from("a"), "same").unwrap();
+            let time = fs::metadata(case.from("a")).unwrap().modified().unwrap();
+            for path in [case.from("a"), decoy.clone()] {
+                fs::write(&path, "same").unwrap();
+                fs::write(ads(&path, zone), ZONE).unwrap();
+                fs::write(ads(&path, "second"), "2").unwrap();
+                let f = OpenOptions::new().write(true).open(&path).unwrap();
+                f.set_modified(time).unwrap();
+            }
+            let before = case.picture();
+            let held = swap.then(|| open(&decoy, 0).unwrap());
+            SUBSTITUTE.set(Some((stream, handle, held)));
+            let mut go = Go(|_: &Progress| true);
+            let report = copy(vec![case.from("a")], &case.0.join("to"), &mut go);
+            SUBSTITUTE.set(None);
+
+            assert!(report.created.is_empty(), "{what}");
+            let expected = if swap { Error::Changed } else { Error::Denied };
+            assert_eq!(report.failures.len(), 1, "{what}");
+            assert_eq!(report.failures[0].1, expected, "{what}");
+            let after = case.picture();
+            let left: Vec<_> = fs::read_dir(case.0.join("to"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            // CopyFile2 取消時自行清除暫存檔，程式確認已不存在，因此不提醒。
+            assert!(
+                left.is_empty() && !report.possible_partial,
+                "{what} {left:?}"
+            );
+            // 來源與替身不變。目的資料夾只有時間會因暫存檔而改變。
+            let keep = |mut p: BTreeMap<PathBuf, Vec<u8>>| {
+                p.remove(&case.0.join("to"));
+                p
+            };
+            assert_eq!(keep(after), keep(before), "{what}");
+        }
+    }
+}
+
+/// 注入：沒有具名串流時，主內容的身分只在複製完成後才能發現不符。
+/// 不能確認暫存檔就是自己寫入的，因此不更名也不刪除。
+#[test]
+fn an_unconfirmed_partial_is_kept_and_reported() {
+    let case = Case::new();
+    let decoy = case.0.join("decoy");
+    fs::write(case.from("a"), "same").unwrap();
+    fs::write(&decoy, "same").unwrap();
+    SUBSTITUTE.set(Some((
+        1,
+        Handle::Destination,
+        Some(open(&decoy, 0).unwrap()),
+    )));
+    let mut go = Go(|_: &Progress| true);
+    let report = copy(vec![case.from("a")], &case.0.join("to"), &mut go);
+    SUBSTITUTE.set(None);
+    assert!(report.created.is_empty() && report.possible_partial);
+    let left: Vec<_> = fs::read_dir(case.0.join("to"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].extension().unwrap(), "partial");
+    assert_eq!(fs::read(&decoy).unwrap(), b"same");
+    assert_eq!(fs::read(case.from("a")).unwrap(), b"same");
+}
