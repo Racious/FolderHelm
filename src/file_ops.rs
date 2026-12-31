@@ -15,6 +15,7 @@ pub struct Key(pub u64, pub u128, pub u64);
 pub struct Item {
     pub path: PathBuf,
     pub key: Key,
+    pub(crate) proof: Option<system::identity::Proof>,
     pub folder: bool,
 }
 
@@ -25,6 +26,7 @@ pub enum Error {
     MissingParent,
     RecycleSettings,
     Changed,
+    Unconfirmed,
     Exists,
     Protected,
     Link,
@@ -45,6 +47,7 @@ impl std::fmt::Display for Error {
             Self::RecycleSettings => "無法確認資源回收筒設定",
             Self::Missing => "找不到原項目，可能已被移動或刪除",
             Self::Changed => "原項目已被替換",
+            Self::Unconfirmed => "無法確認是否為原項目",
             Self::Exists => "已有同名項目，請換一個名稱",
             Self::Protected => "這是受保護的資料夾",
             Self::Link => "無法操作連結、掛接點或經過連結的路徑",

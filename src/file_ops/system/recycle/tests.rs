@@ -604,7 +604,9 @@ fn recycle_history_copy_folder() {
     let bin = t.bin();
     let mut h = History::default();
     let folder = Local.create(&t.0, "copied").unwrap();
-    h.copied(vec![folder.clone()]);
+    let mut stale = folder.clone();
+    stale.key.1 ^= 1;
+    h.copied(vec![stale]);
     let child = folder.path.join("later");
     fs::write(&child, b"keep").unwrap();
     let mut absent = t.bin();
@@ -707,4 +709,756 @@ fn copy_undo_mixed() {
     bin.0.limit = Err(NO_BIN);
     assert!(!h.replay_trash(&bin, true).unwrap().failures[0].discarded);
     assert_eq!(h.trash_count(true), Some(1));
+}
+
+use crate::file_ops::copy::{Choice, Monitor, Progress, simulated_cross};
+struct Watch<F>(F);
+impl<F: FnMut(&Progress) -> bool> Monitor for Watch<F> {
+    fn proceed(&mut self, p: &Progress) -> bool {
+        (self.0)(p)
+    }
+    fn conflict(&mut self, _: &Path) -> Choice {
+        Choice::Keep
+    }
+}
+#[test]
+fn move_cross_failures() {
+    for mode in 0..12 {
+        let t = Temp::new();
+        let mut bin = t.bin();
+        let file = t.file("source");
+        let dest = t.0.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let target = dest.join("source");
+        match mode {
+            1 => bin.0.limit = Err(NO_BIN),
+            2 => bin.0.limit = Ok(1),
+            3 | 4 | 5 => {
+                bin.0.hook = Box::new(move |s| {
+                    if s == ["checked", "write", "rename"][mode - 3] {
+                        Err(Error::Denied)
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            _ => (),
+        }
+        let mut once = false;
+        let report = simulated_cross(
+            vec![file.path.clone()],
+            &dest,
+            &mut Watch(|p: &Progress| {
+                if mode == 6 && p.bytes > 0 {
+                    return false;
+                }
+                if p.done > 0 && !once {
+                    once = true;
+                    match mode {
+                        7 => return false,
+                        8 => fs::write(&file.path, b"modified!").unwrap(),
+                        9 => fs::remove_file(&file.path).unwrap(),
+                        10 => {
+                            fs::rename(&file.path, t.0.join("old")).unwrap();
+                            fs::write(&file.path, b"new").unwrap()
+                        }
+                        11 => fs::write(&target, b"changed!").unwrap(),
+                        _ => (),
+                    }
+                }
+                true
+            }),
+            &bin,
+        );
+        assert_eq!(
+            report.moved.len(),
+            usize::from(mode == 0),
+            "{mode}: {report:?}"
+        );
+        assert!(!report.upload);
+        if mode == 0 {
+            assert!(!file.path.exists());
+            assert_eq!(
+                fs::read(&report.across[0].stored.recycled.path).unwrap(),
+                b"original"
+            )
+        } else {
+            empty(&bin);
+            if mode != 9 {
+                assert_eq!(
+                    fs::read(&file.path).unwrap(),
+                    match mode {
+                        8 => b"modified!" as &[u8],
+                        10 => b"new",
+                        _ => b"original",
+                    }
+                )
+            }
+        }
+        if mode == 6 {
+            assert!(report.cancelled && fs::read_dir(&dest).unwrap().count() == 0)
+        } else {
+            assert_eq!(
+                fs::read(target).unwrap(),
+                if mode == 11 { b"changed!" } else { b"original" }
+            )
+        }
+        if mode == 7 {
+            assert!(report.cancelled)
+        }
+    }
+}
+#[test]
+fn move_cross_tree() {
+    for mode in 0..5 {
+        let t = Temp::new();
+        let bin = t.bin();
+        let src = t.0.join("tree");
+        let dest = t.0.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(src.join("x"), b"ok").unwrap();
+        let outside = t.file("outside_file");
+        if mode == 1 {
+            fs::create_dir(t.0.join("outside")).unwrap();
+            fs::write(t.0.join("outside/ext"), b"outside").unwrap();
+            junction(&t.0, r"tree\link", "outside")
+        }
+        let mut once = false;
+        let r = simulated_cross(
+            vec![src.clone()],
+            &dest,
+            &mut Watch(|p: &Progress| {
+                if p.done > 0 && p.done == p.count && !once {
+                    once = true;
+                    match mode {
+                        2 => fs::write(src.join("added"), b"new").unwrap(),
+                        3 => fs::remove_file(src.join("x")).unwrap(),
+                        4 => fs::write(src.join("x"), b"changed").unwrap(),
+                        _ => (),
+                    }
+                }
+                true
+            }),
+            &bin,
+        );
+        assert_eq!(r.moved.len(), usize::from(mode == 0), "{mode}: {r:?}");
+        assert_eq!(fs::read(dest.join("tree/x")).unwrap(), b"ok");
+        assert_eq!(src.exists(), mode != 0);
+        if mode == 1 {
+            assert!(!dest.join("tree/link").exists());
+            assert_eq!(fs::read(t.0.join("outside/ext")).unwrap(), b"outside")
+        }
+        if mode == 2 {
+            assert_eq!(fs::read(src.join("added")).unwrap(), b"new")
+        }
+        assert_eq!(fs::read(outside.path).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn move_history_mixed() {
+    use crate::file_ops::copy::move_local;
+    let t = Temp::new();
+    let bin = t.bin();
+    let mut h = History::default();
+    let dest = t.0.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let a = t.file("a");
+    let b = t.file("b");
+    let c = t.file("c");
+    let renamed = h
+        .perform(
+            &Local,
+            Action::Rename {
+                item: a.clone(),
+                name: "aa".into(),
+                initial: false,
+            },
+        )
+        .unwrap()
+        .after
+        .unwrap();
+    let mut watch = Watch(|_: &Progress| true);
+    let mut report = move_local(vec![renamed.path.clone()], &dest, &mut watch);
+    let mut cross = simulated_cross(vec![b.path.clone()], &dest, &mut watch, &bin);
+    let mut missing = t.bin();
+    missing.0.limit = Err(NO_BIN);
+    let partial = simulated_cross(vec![c.path.clone()], &dest, &mut watch, &missing);
+    report.created.extend(cross.created);
+    report.moved.extend(cross.moved);
+    report.across.append(&mut cross.across);
+    report.created.extend(partial.created);
+    assert_eq!(report.created.len(), 3);
+    h.moved(&mut report);
+    let extra = t.file("extra");
+    h.copied(vec![extra.clone()]);
+    h.trash(&bin, vec![Ok(c.clone())]);
+    assert!(h.replay_trash(&bin, false).unwrap().restoring);
+    assert!(!h.replay_trash(&bin, false).unwrap().restoring);
+    fs::write(&renamed.path, b"occupied").unwrap();
+    let result = h.replay_moves(Some(&bin), false);
+    assert_eq!(result.failures[0].reason, Error::Exists);
+    assert_eq!(result.moved.len(), 2);
+    assert_eq!(fs::read(&renamed.path).unwrap(), b"occupied");
+    assert_eq!(fs::read(&b.path).unwrap(), b"original");
+    fs::rename(&renamed.path, t.0.join("other")).unwrap();
+    assert_eq!(h.replay_moves(Some(&bin), false).moved.len(), 1);
+    assert_eq!(h.move_count(true), Some(3));
+    h.perform(&Local, Action::Undo).unwrap();
+    assert!(a.path.exists());
+    h.perform(&Local, Action::Redo).unwrap();
+    let redo = h.replay_moves(Some(&bin), true);
+    assert!(redo.failures.is_empty(), "{:?}", redo.failures);
+    for name in ["aa", "b", "c"] {
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"original")
+    }
+    assert!(!b.path.exists() && c.path.exists());
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+    assert_eq!(h.replay_trash(&bin, true).unwrap().moved.len(), 1);
+}
+#[test]
+fn move_history_cross_guards() {
+    for mode in 0..6 {
+        let t = Temp::new();
+        let bin = t.bin();
+        let mut h = History::default();
+        let a = t.file("a");
+        let dest = t.0.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let after = dest.join("a");
+        let mut report = simulated_cross(
+            vec![a.path.clone()],
+            &dest,
+            &mut Watch(|_: &Progress| true),
+            &bin,
+        );
+        h.moved(&mut report);
+        let mut failed = t.bin();
+        match mode {
+            0 => fs::remove_file(&after).unwrap(),
+            1 => fs::write(&after, b"edited copy").unwrap(),
+            2 => failed.0.limit = Err(NO_BIN),
+            3 => failed.0.limit = Err(Error::Busy),
+            _ => (),
+        }
+        let result = h.replay_moves(Some(&failed), false);
+        assert_eq!(result.completed, usize::from(mode >= 4));
+        assert_eq!(result.retained, (1..=3).contains(&mode));
+        assert_eq!(fs::read(&a.path).unwrap(), b"original");
+        if mode < 4 {
+            assert_eq!(result.failures.len(), 1);
+            if mode > 0 {
+                assert_eq!(
+                    fs::read(&after).unwrap(),
+                    if mode == 1 {
+                        b"edited copy" as &[u8]
+                    } else {
+                        b"original"
+                    }
+                )
+            }
+            assert_eq!(h.move_count(true), None);
+            if mode != 3 {
+                assert_eq!(h.move_count(false), None);
+                continue;
+            }
+            assert_eq!(h.replay_moves(Some(&bin), false).moved.len(), 1);
+        }
+        if mode == 4 {
+            fs::write(&a.path, b"edited original").unwrap();
+            assert_eq!(h.replay_moves(Some(&bin), true).failures.len(), 1);
+            assert!(!after.exists());
+            assert_eq!(fs::read(a.path).unwrap(), b"edited original");
+        } else {
+            if mode == 5 {
+                fs::write(&after, b"occupied").unwrap();
+                assert_eq!(
+                    h.replay_moves(Some(&bin), true).failures[0].reason,
+                    Error::Exists
+                );
+                assert_eq!(fs::read(&after).unwrap(), b"occupied");
+                assert_eq!(fs::read(&a.path).unwrap(), b"original");
+                fs::rename(&after, t.0.join("other")).unwrap();
+            }
+            assert_eq!(h.replay_moves(Some(&bin), true).moved.len(), 1);
+            assert_eq!(fs::read(after).unwrap(), b"original");
+        }
+    }
+}
+#[test]
+fn move_history_missing_parent() {
+    let t = Temp::new();
+    let mut h = History::default();
+    let d = t.0.join("d");
+    let src = t.0.join("src");
+    fs::create_dir(&d).unwrap();
+    fs::create_dir(&src).unwrap();
+    let a = t.file("src/a");
+    let mut r = crate::file_ops::copy::move_local(
+        vec![a.path.clone()],
+        &d,
+        &mut Watch(|_: &Progress| true),
+    );
+    h.moved(&mut r);
+    fs::remove_dir(&src).unwrap();
+    assert_eq!(
+        h.replay_moves(None, false).failures[0].reason,
+        Error::MissingParent
+    );
+    assert_eq!(fs::read(d.join("a")).unwrap(), b"original");
+    fs::create_dir(&src).unwrap();
+    assert_eq!(h.replay_moves(None, false).moved.len(), 1);
+    assert_eq!(fs::read(a.path).unwrap(), b"original")
+}
+
+struct Cloud;
+impl Cloud {
+    fn at(root: &Path) -> Self {
+        identity::SIMULATE.replace(Some(fs::canonicalize(root).unwrap()));
+        assert!(identity::portable(&open(root, 0).unwrap()));
+        Self
+    }
+    fn change() {
+        identity::GENERATION.set(identity::GENERATION.get() + 1)
+    }
+}
+impl Drop for Cloud {
+    fn drop(&mut self) {
+        identity::UPLOADED.set(None);
+        identity::SIMULATE.replace(None);
+        identity::GENERATION.set(0)
+    }
+}
+
+#[test]
+fn portable_cross() {
+    let t = Temp::new();
+    let bin = t.bin();
+    let dest = t.0.join("cloud");
+    fs::create_dir(&dest).unwrap();
+    let _mock = Cloud::at(&dest);
+    let tree = t.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    for (name, data) in [
+        ("a", "abc"),
+        ("empty", ""),
+        ("tree/one", "one"),
+        ("tree/two", "two"),
+    ] {
+        fs::write(t.0.join(name), data).unwrap()
+    }
+    let mut during = false;
+    let r = simulated_cross(
+        ["a", "empty", "tree"].map(|s| t.0.join(s)).to_vec(),
+        &dest,
+        &mut Watch(|p: &Progress| {
+            if !p.scanning {
+                if p.bytes > 0 && p.done == 0 {
+                    during = true
+                }
+                Cloud::change();
+            }
+            true
+        }),
+        &bin,
+    );
+    assert!(during);
+    assert!(r.upload);
+    assert!(r.across.iter().all(|a| a.duplicate.is_portable()));
+    assert_eq!(r.moved.len(), 3, "{r:?}");
+    for (name, data) in [
+        ("a", "abc"),
+        ("empty", ""),
+        ("tree/one", "one"),
+        ("tree/two", "two"),
+    ] {
+        assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), data);
+        assert!(!t.0.join(name).exists())
+    }
+    for a in &r.across {
+        assert!(a.stored.recycled.path.exists())
+    }
+    let original = t.file("only-copy");
+    let mut absent = t.bin();
+    absent.0.limit = Err(NO_BIN);
+    let copied = simulated_cross(
+        vec![original.path.clone()],
+        &dest,
+        &mut Watch(|_: &Progress| true),
+        &absent,
+    );
+    assert!(!copied.upload && copied.moved.is_empty() && copied.created.len() == 1);
+    assert!(original.path.exists());
+}
+
+#[test]
+fn portable_replay() {
+    let t = Temp::new();
+    let dest = t.0.join("to");
+    fs::create_dir(&dest).unwrap();
+    let _mock = Cloud::at(&t.0);
+    let mut h = History::default();
+    let mut item = h
+        .perform(&Local, Action::Create(t.0.clone()))
+        .unwrap()
+        .after
+        .unwrap();
+    for (i, name) in ["first", "second", "third"].iter().enumerate() {
+        Cloud::change();
+        let old = item.key;
+        item = h
+            .perform(
+                &Local,
+                Action::Rename {
+                    item,
+                    name: (*name).into(),
+                    initial: i == 0,
+                },
+            )
+            .unwrap()
+            .after
+            .unwrap();
+        assert_ne!(old, item.key);
+        assert_eq!(item.key, Local.inspect(&item.path, true).unwrap().key);
+        assert_eq!(h.counts(), (i + 1, 0));
+    }
+    let f = t.file("source");
+    let mut r = copy::move_local(
+        vec![item.path.clone(), f.path.clone()],
+        &dest,
+        &mut Watch(|_: &Progress| true),
+    );
+    assert_eq!(r.moved.len(), 2, "{r:?}");
+    assert!(!r.upload);
+    h.moved(&mut r);
+    for redo in [false, true, false] {
+        Cloud::change();
+        if redo {
+            for _ in 0..3 {
+                h.perform(&Local, Action::Redo).unwrap();
+            }
+        }
+        let b = h.replay_moves(None, redo);
+        assert!(b.failures.is_empty(), "{:?}", b.failures);
+        assert_eq!(b.moved.len(), 2);
+        assert_eq!(dest.join("third").exists(), redo);
+        assert_eq!(
+            fs::read(if redo {
+                dest.join("source")
+            } else {
+                f.path.clone()
+            })
+            .unwrap(),
+            b"original"
+        );
+        if !redo {
+            for _ in 0..3 {
+                h.perform(&Local, Action::Undo).unwrap();
+            }
+            assert!(!item.path.exists())
+        }
+    }
+}
+
+#[test]
+fn portable_rejections() {
+    let t = Temp::new();
+    let a = t.file("a");
+    let mut wrong = a.clone();
+    wrong.key.1 ^= 1;
+    assert_eq!(Local.rename(&wrong, "other", false), Err(Error::Changed));
+    assert_eq!(fs::read(&a.path).unwrap(), b"original");
+    let _mock = Cloud::at(&t.0);
+    let file = Local.inspect(&a.path, false).unwrap();
+    for case in 0..6 {
+        let mut bad = file.clone();
+        let Some(identity::Proof::File(size, time)) = &mut bad.proof else {
+            panic!()
+        };
+        match case {
+            0 => *size += 1,
+            1 => *time += 1,
+            // 舊值較早，不能因為新值碰巧等於修改時間就接受。
+            2 => bad.key.2 -= 1,
+            3 => bad.key.2 = 0,
+            4 => bad.key.0 += 1,
+            _ => bad.folder = true,
+        }
+        assert_eq!(Local.rename(&bad, "other", false), Err(Error::Unconfirmed));
+        assert_eq!(fs::read(&a.path).unwrap(), b"original");
+        assert!(!t.0.join("other").exists())
+    }
+    let dir = Local.create(&t.0, "dir").unwrap();
+    fs::write(dir.path.join("child"), b"keep").unwrap();
+    assert_eq!(Local.rename(&dir, "other", false), Err(Error::Unconfirmed));
+    assert!(Local.undo_create(&dir).is_err());
+    let mut item = Local.inspect(&dir.path, true).unwrap();
+    item = Local.rename(&item, "renamed", false).unwrap();
+    fs::write(item.path.join("child"), b"longer").unwrap();
+    assert_eq!(Local.rename(&item, "dir", true), Err(Error::Unconfirmed));
+    assert!(!dir.path.exists());
+    assert_eq!(fs::read(item.path.join("child")).unwrap(), b"longer");
+    assert_eq!(Error::Unconfirmed.to_string(), "無法確認是否為原項目");
+}
+
+#[test]
+fn portable_move_guard() {
+    let t = Temp::new();
+    let _mock = Cloud::at(&t.0);
+    let dir = Local.create(&t.0, "src").unwrap();
+    let dest = t.0.join("to");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dir.path.join("one"), b"one").unwrap();
+    let mut r = copy::move_local(
+        vec![dir.path.clone()],
+        &dest,
+        &mut Watch(|_: &Progress| true),
+    );
+    assert_eq!(r.moved.len(), 1);
+    let mut h = History::default();
+    h.moved(&mut r);
+    let live = dest.join("src");
+    fs::write(live.join("two"), b"two").unwrap();
+    let b = h.replay_moves(None, false);
+    assert_eq!(b.failures[0].reason, Error::Unconfirmed);
+    assert!(!dir.path.exists());
+    assert_eq!(fs::read(live.join("one")).unwrap(), b"one");
+    assert_eq!(fs::read(live.join("two")).unwrap(), b"two");
+    assert_eq!(
+        identity::compare(Key(1, 2, 0), Key(1, 2, 0), Some(()), Some(())),
+        Err(Error::Unconfirmed)
+    );
+    assert_eq!(
+        identity::compare(Key(1, 2, 3), Key(1, 4, 3), None::<()>, None),
+        Err(Error::Changed)
+    );
+}
+
+fn upload_now() {
+    identity::UPLOADED.set(Some(true));
+    Cloud::change()
+}
+#[test]
+fn upload_time_copy() {
+    for phase in 0..3 {
+        for name in ["regular", "empty", "tree"] {
+            let t = Temp::new();
+            let dest = t.0.join("destination");
+            fs::create_dir(&dest).unwrap();
+            let src = t.0.join(name);
+            if name == "tree" {
+                fs::create_dir_all(src.join("inside")).unwrap();
+                fs::write(src.join("a"), b"first").unwrap();
+                fs::write(src.join("inside/b"), b"second").unwrap()
+            } else {
+                fs::write(&src, if name == "empty" { "" } else { "data" }).unwrap()
+            }
+            let _mock = Cloud::at(&dest);
+            identity::UPLOADED.set(Some(false));
+            let mut bin = t.bin();
+            if phase == 2 {
+                bin.0.hook = Box::new(|stage| {
+                    if stage == "rename" {
+                        upload_now()
+                    }
+                    Ok(())
+                })
+            }
+            let mut start = false;
+            let mut ticks = 0;
+            let r = simulated_cross(
+                vec![src.clone()],
+                &dest,
+                &mut Watch(|p: &Progress| {
+                    if !p.scanning && phase == 0 && !start && p.done == usize::from(name == "tree")
+                    {
+                        ticks += 1;
+                        if (name == "empty" && ticks >= 2) || p.bytes > 0 {
+                            start = true;
+                            upload_now()
+                        }
+                    }
+                    if phase == 1 && p.done == p.count && p.done > 0 {
+                        upload_now()
+                    }
+                    true
+                }),
+                &bin,
+            );
+            assert_eq!(identity::UPLOADED.get(), Some(true), "{name}/{phase}");
+            assert_eq!(r.moved.len(), 1, "{name}/{phase} {r:?}");
+            assert!(!src.exists());
+            assert!(r.across[0].stored.recycled.path.exists());
+            let target = dest.join(name);
+            if name == "tree" {
+                assert_eq!(fs::read(target.join("a")).unwrap(), b"first");
+                assert_eq!(fs::read(target.join("inside/b")).unwrap(), b"second")
+            } else {
+                assert_eq!(
+                    fs::read_to_string(target).unwrap(),
+                    if name == "empty" { "" } else { "data" }
+                );
+                assert_eq!(r.created[0].key.2, r.across[0].live.key.2);
+                assert_ne!(r.created[0].key.2, u64::MAX - 1)
+            }
+        }
+    }
+}
+
+#[test]
+fn upload_time_replay() {
+    for folder in [false, true] {
+        for moving in [false, true] {
+            let t = Temp::new();
+            let dest = t.0.join("dest");
+            fs::create_dir(&dest).unwrap();
+            let src = t.0.join("a");
+            if folder {
+                fs::create_dir(&src).unwrap();
+                fs::write(src.join("child"), b"x").unwrap()
+            } else {
+                fs::write(&src, b"x").unwrap()
+            }
+            let _mock = Cloud::at(&t.0);
+            identity::UPLOADED.set(Some(false));
+            let mut h = History::default();
+            let to = if moving {
+                let mut r =
+                    copy::move_local(vec![src.clone()], &dest, &mut Watch(|_: &Progress| true));
+                h.moved(&mut r);
+                dest.join("a")
+            } else {
+                h.perform(
+                    &Local,
+                    Action::Rename {
+                        item: Local.inspect(&src, folder).unwrap(),
+                        name: "b".into(),
+                        initial: false,
+                    },
+                )
+                .unwrap();
+                t.0.join("b")
+            };
+            upload_now();
+            for redo in [false, true, false] {
+                if moving {
+                    let b = h.replay_moves(None, redo);
+                    assert_eq!(b.completed, 1, "{:?}", b.failures)
+                } else {
+                    h.perform(&Local, if redo { Action::Redo } else { Action::Undo })
+                        .unwrap();
+                }
+                assert_eq!(src.exists(), !redo);
+                assert_eq!(to.exists(), redo);
+            }
+            identity::UPLOADED.set(Some(false));
+            if moving {
+                assert_eq!(
+                    h.replay_moves(None, true).failures[0].reason,
+                    Error::Unconfirmed
+                )
+            } else {
+                assert_eq!(
+                    h.perform(&Local, Action::Redo).unwrap_err().reason,
+                    Error::Unconfirmed
+                )
+            }
+            assert!(!to.exists());
+            assert_eq!(
+                fs::read(if folder { src.join("child") } else { src }).unwrap(),
+                b"x"
+            )
+        }
+    }
+}
+#[test]
+fn upload_time_reject() {
+    let t = Temp::new();
+    let a = t.file("a");
+    let mut fake = a.clone();
+    fake.key.2 = u64::MAX - 1;
+    // NTFS 使用完整鍵，即使現值等於原修改時間也不能接受。
+    let modified =
+        std::os::windows::fs::MetadataExt::last_write_time(&fs::metadata(&a.path).unwrap());
+    let mut strict_now = a.key;
+    strict_now.2 = modified;
+    assert_eq!(
+        identity::compare(fake.key, strict_now, None::<(u64, u64)>, None),
+        Err(Error::Changed)
+    );
+    assert_eq!(Local.rename(&fake, "to", false), Err(Error::Changed));
+    let _mock = Cloud::at(&t.0);
+    upload_now();
+    let current = Local.inspect(&a.path, false).unwrap();
+    let time = current.key.2;
+    for (created, modified, size) in [
+        (time - 1, time, 8),
+        (time + 1, time + 1, 8),
+        (time + 1, time, 9),
+        (0, time, 8),
+    ] {
+        let mut bad = current.clone();
+        bad.key.2 = created;
+        bad.proof = Some(identity::Proof::File(size, modified));
+        assert_eq!(Local.rename(&bad, "to", false), Err(Error::Unconfirmed));
+    }
+    identity::UPLOADED.set(Some(false));
+    for created in [time, time - 1, time + 10] {
+        let mut bad = current.clone();
+        bad.key.2 = created;
+        assert_eq!(Local.rename(&bad, "to", false), Err(Error::Unconfirmed));
+    }
+    let mut folder = Local.create(&t.0, "folder").unwrap();
+    folder.key.2 += 1;
+    assert_eq!(Local.rename(&folder, "to", false), Err(Error::Unconfirmed));
+    assert!(folder.path.is_dir());
+    assert!(!t.0.join("to").exists());
+    assert_eq!(fs::read(a.path).unwrap(), b"original")
+}
+
+#[test]
+fn post_rename_replay() {
+    for moving in [true, false] {
+        let t = Temp::new();
+        let _cloud = Cloud::at(&t.0);
+        let a = t.file("source");
+        let mut h = History::default();
+        let earlier = h
+            .perform(&Local, Action::Create(t.0.clone()))
+            .unwrap()
+            .after
+            .unwrap();
+        if moving {
+            let dest = t.0.join("dest");
+            fs::create_dir(&dest).unwrap();
+            let mut r =
+                copy::move_local(vec![a.path.clone()], &dest, &mut Watch(|_: &Progress| true));
+            h.moved(&mut r)
+        } else {
+            h.perform(
+                &Local,
+                Action::Rename {
+                    item: a.clone(),
+                    name: "renamed".into(),
+                    initial: false,
+                },
+            )
+            .unwrap();
+        }
+        identity::FAIL_REOPEN.lock().unwrap().push(a.path.clone());
+        if moving {
+            let b = h.replay_moves(None, false);
+            assert!(b.arrived[0].unverified());
+            assert_eq!(b.completed, 1);
+            assert!(b.failures.is_empty());
+        } else {
+            let c = h.perform(&Local, Action::Undo).unwrap();
+            assert!(c.after.unwrap().unverified());
+        }
+        assert_eq!(h.counts(), (1, 0));
+        h.perform(&Local, Action::Undo).unwrap();
+        assert!(!earlier.path.exists());
+        assert_eq!(fs::read(a.path).unwrap(), b"original")
+    }
 }

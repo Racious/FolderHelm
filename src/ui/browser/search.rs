@@ -70,7 +70,7 @@ impl Pane {
         }
     }
 
-    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.apply_filter("", cx);

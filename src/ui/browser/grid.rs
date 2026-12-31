@@ -390,6 +390,7 @@ impl Pane {
             });
         let cell = div()
             .id(("row", index as usize))
+            .when(self.is_cut(index), |cell| cell.opacity(0.45))
             .on_mouse_move(cx.listener(move |pane, _, _, _| pane.preview.hit = Some(index)))
             .debug_selector(|| format!("item-{item}"))
             .role(Role::ListBoxOption)

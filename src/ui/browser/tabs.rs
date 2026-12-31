@@ -128,6 +128,7 @@ impl Browser {
         pane.update(cx, |p, _| {
             p.edit.enabled = self.files.ops.is_some();
             p.edit.clipboard = self.files.clipboard.clone();
+            p.edit.cut = self.files.cut.clone();
             p.edit.can_trash = self.files.recycler.is_some();
         });
         cx.subscribe_in(&pane, window, Self::transfer).detach();

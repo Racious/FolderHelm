@@ -29,6 +29,7 @@ enum Command {
     Rename,
     Trash,
     Copy,
+    Cut,
     Paste,
     CopyPath,
     CopyName,
@@ -45,6 +46,7 @@ impl Command {
             Self::Open => "開啟",
             Self::NewTab => "在新分頁開啟",
             Self::Copy => "複製",
+            Self::Cut => "剪下",
             Self::Paste => "貼上",
             Self::Trash => "移到資源回收筒",
             Self::Rename => "重新命名",
@@ -99,7 +101,7 @@ impl Popup {
         }
         if self.transfer && self.branch.is_none() {
             if self.target.name.is_some() || !self.target.batch.is_empty() {
-                commands.push(Copy)
+                commands.extend([Copy, Cut])
             } else if self.writable {
                 commands.push(Paste)
             }
@@ -110,7 +112,7 @@ impl Popup {
 
 pub(super) struct ContextMenu {
     popup: Option<Popup>,
-    focus: [FocusHandle; 8],
+    focus: [FocusHandle; 9],
 }
 
 impl ContextMenu {
@@ -367,8 +369,13 @@ impl Pane {
                     self.notice = Some("名稱含無法以 Unicode 表示的字元，無法複製".into());
                 }
             }
-            Command::Copy | Command::Paste => {
-                cx.emit(super::copy::Transfer(action == Command::Paste))
+            Command::Copy | Command::Cut | Command::Paste => {
+                use super::copy::Transfer;
+                cx.emit(match action {
+                    Command::Cut => Transfer::Cut,
+                    Command::Paste => Transfer::Paste,
+                    _ => Transfer::Copy,
+                })
             }
             Command::Trash => self.delete_selected(cx),
             Command::Create => self.create_folder(cx),

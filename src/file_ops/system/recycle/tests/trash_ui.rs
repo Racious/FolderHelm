@@ -438,23 +438,23 @@ fn restored_search(cx: &mut TestAppContext) {
     assert_eq!(peer.read_with(u.cx, |p, _| p.listing().row_count()), 1);
 }
 
+use crate::file_ops::clipboard::{Clipboard, Data, put};
+#[derive(Default)]
+struct Board(std::sync::Mutex<Option<Data>>);
+impl Clipboard for Board {
+    fn available(&self) -> bool {
+        true
+    }
+    fn read(&self) -> Result<Data, &'static str> {
+        self.0.lock().unwrap().take().ok_or("empty")
+    }
+    fn write(&self, data: Data) -> Result<(), &'static str> {
+        *self.0.lock().unwrap() = Some(data);
+        Ok(())
+    }
+}
 #[gpui::test]
 fn copy_undo_next_operation(cx: &mut TestAppContext) {
-    use crate::file_ops::clipboard::{Clipboard, Data, put};
-    #[derive(Default)]
-    struct Board(std::sync::Mutex<Option<Data>>);
-    impl Clipboard for Board {
-        fn available(&self) -> bool {
-            true
-        }
-        fn read(&self) -> Result<Data, &'static str> {
-            self.0.lock().unwrap().take().ok_or("empty")
-        }
-        fn write(&self, data: Data) -> Result<(), &'static str> {
-            *self.0.lock().unwrap() = Some(data);
-            Ok(())
-        }
-    }
     let mut u = open(cx, &[]);
     let board = Arc::new(Board::default());
     let src = u._temp.file("source");
@@ -492,4 +492,80 @@ fn copy_undo_next_operation(cx: &mut TestAppContext) {
     assert!(!folder.exists());
     assert_eq!(fs::read(u.root.join("source")).unwrap(), b"original");
     assert_eq!(fs::read(src.path).unwrap(), b"original");
+}
+
+#[gpui::test]
+fn post_rename_f2(cx: &mut TestAppContext) {
+    let mut u = open(cx, &["from/a/inner/", "from/a/inner/data"]);
+    u.press("ctrl-shift-n", false);
+    u.press("escape", false);
+    let earlier = u.root.join("新增資料夾");
+    assert!(earlier.is_dir());
+    let child = u.tab("from/a/inner");
+    let parent = u.tab("from");
+    let dest = u.root.join("from/new");
+    super::identity::FAIL_REOPEN
+        .lock()
+        .unwrap()
+        .push(dest.clone());
+    u.press("home", false);
+    u.press("f2", false);
+    u.input("new");
+    u.press("enter", false);
+    assert_eq!(u.notice(), "已改名，但無法確認，未加入復原。");
+    assert!(u.text().is_none());
+    assert_eq!(fs::read(dest.join("inner/data")).unwrap(), b"original");
+    assert!(!u.root.join("from/a").exists());
+    u.location(&child, "from/new/inner");
+    assert_eq!(
+        parent.read_with(u.cx, |p, _| p.selected_path()),
+        Some(dest.clone())
+    );
+    u.press("ctrl-z", false);
+    assert!(!earlier.exists(), "{}", u.notice());
+    assert!(dest.is_dir());
+}
+#[gpui::test]
+fn post_rename_batch(cx: &mut TestAppContext) {
+    use crate::file_ops::clipboard::cut;
+    let mut u = open(cx, &["from/", "from/a", "from/b", "to/"]);
+    let from = u.tab("from");
+    let dest = u.tab("to");
+    let board = Arc::new(Board::default());
+    cut(
+        board.as_ref(),
+        &[u.root.join("from/a"), u.root.join("from/b")],
+    )
+    .unwrap();
+    u.b.update(u.cx, |b, cx| b.set_clipboard(board, cx));
+    super::identity::FAIL_REOPEN
+        .lock()
+        .unwrap()
+        .push(u.root.join("to/a"));
+    u.press("ctrl-v", false);
+    for _ in 0..4000 {
+        u.cx.run_until_parked();
+        if !u.b.read_with(u.cx, |b, _| b.file_busy()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2))
+    }
+    let text = u.notice();
+    assert!(
+        text.contains("1 項已移動，但無法確認，未加入復原")
+            && text.contains("已移動 2 項")
+            && !text.contains("未完成"),
+        "{text}"
+    );
+    assert_eq!(from.read_with(u.cx, |p, _| p.listing().row_count()), 0);
+    assert_eq!(dest.read_with(u.cx, |p, _| p.selection_count()), 2);
+    for name in ["a", "b"] {
+        assert!(!u.root.join("from").join(name).exists());
+        assert_eq!(fs::read(u.root.join("to").join(name)).unwrap(), b"original")
+    }
+    u.press("ctrl-z", false);
+    assert!(u.root.join("to/a").exists());
+    assert!(u.root.join("from/b").exists());
+    assert!(!u.root.join("to/b").exists());
+    assert_eq!(from.read_with(u.cx, |p, _| p.listing().row_count()), 1);
 }

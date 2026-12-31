@@ -159,6 +159,35 @@ pub(super) fn details(items: &[Prepared]) -> [String; 3] {
 }
 
 pub(super) fn describe(b: &Batch, undo: bool) -> String {
+    if b.moving {
+        let verb = if b.redo { "重做" } else { "復原" };
+        let mut text = format!("已{verb}移動 {} 項。", b.completed);
+        let unverified = b.arrived.iter().filter(|i| i.unverified()).count();
+        if unverified > 0 {
+            text.push_str(&format!("{unverified} 項已移動，但無法確認，未加入復原。"))
+        }
+        if b.retained {
+            text.push_str("原檔已還原，複本仍留在目的位置。")
+        }
+        if let Some(f) = b.failures.first() {
+            text.push_str(&format!(
+                "{} 項未完成。『{}』，{}。",
+                b.failures.len() + b.skipped,
+                failure_name(&f.path),
+                f.reason
+            ));
+            if b.failures.iter().any(|f| f.discarded) {
+                text.push_str("失效項目不能再復原或重做。")
+            }
+            if !b.retained && b.uncertain.is_none() {
+                text.push_str("未回收的項目留在原處，已還原的項目也會保留。")
+            }
+        }
+        if b.uncertain.is_some() {
+            text.push_str(&format!("無法確認回收紀錄，剩餘 {} 項未處理。", b.skipped))
+        }
+        return text;
+    }
     let mut msg = Vec::new();
     if !b.moved.is_empty() {
         let what = if b.moved.len() == 1 && b.failures.is_empty() {
@@ -201,7 +230,7 @@ pub(super) fn describe(b: &Batch, undo: bool) -> String {
                         crate::file_ops::Error::Missing | crate::file_ops::Error::Changed
                     )
             }) {
-                msg.push("無法回收的複本仍留在原處。".into());
+                msg.push("無法復原，無法回收的複本仍留在原處。".into());
             }
         }
         if lost > 0 {
@@ -260,4 +289,33 @@ fn copy_failure_summary() {
     assert_eq!(text.matches("copy-").count(), 1);
     assert!(!text.contains("次要原因"));
     assert!(text.contains("仍留在原處") && text.contains("已移除 300 項"));
+}
+
+#[test]
+fn move_notice_counts() {
+    let mut b = Batch {
+        moving: true,
+        completed: 3,
+        ..Default::default()
+    };
+    assert_eq!(describe(&b, true), "已復原移動 3 項。");
+    b.redo = true;
+    assert_eq!(describe(&b, false), "已重做移動 3 項。");
+    b.redo = false;
+    b.retained = true;
+    b.failures.push(crate::file_ops::Failure {
+        path: "copy".into(),
+        reason: crate::file_ops::Error::Busy,
+        discarded: false,
+    });
+    let msg = describe(&b, true);
+    for s in [
+        "已復原移動 3 項",
+        "原檔已還原，複本仍留在目的位置",
+        "1 項未完成",
+        "copy",
+        "使用中",
+    ] {
+        assert!(msg.contains(s), "{msg}")
+    }
 }

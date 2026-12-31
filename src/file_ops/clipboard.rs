@@ -14,6 +14,7 @@ use windows::{
 };
 const DROP: u32 = 15;
 const COPY: u32 = 1;
+const MOVE: u32 = 2;
 const BUSY: &str = "剪貼簿正由其他程式使用，請稍後再試";
 const BAD: &str = "剪貼簿的檔案清單格式無效";
 const EMPTY: &str = "剪貼簿沒有檔案";
@@ -27,6 +28,16 @@ pub trait Clipboard: Send + Sync {
     fn available(&self) -> bool;
     fn read(&self) -> Result<Data>;
     fn write(&self, data: Data) -> Result<()>;
+    fn sequence(&self) -> Option<u32> {
+        None
+    }
+    fn write_marked(&self, data: Data) -> Result<Option<u32>> {
+        self.write(data)?;
+        Ok(None)
+    }
+    fn clear_if(&self, _sequence: u32) -> Result<()> {
+        Err(BUSY)
+    }
 }
 fn ordinary(p: &Path) -> Result<PathBuf> {
     let exact = crate::paths::exact(p).map_err(|_| UNSAFE)?;
@@ -45,8 +56,18 @@ fn ordinary(p: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn put(board: &dyn Clipboard, paths: &[PathBuf]) -> Result<()> {
+    send(board, paths, COPY).map(|_| ())
+}
+pub fn cut(board: &dyn Clipboard, paths: &[PathBuf]) -> Result<Option<u32>> {
+    send(board, paths, MOVE)
+}
+fn send(board: &dyn Clipboard, paths: &[PathBuf], effect: u32) -> Result<Option<u32>> {
     if paths.is_empty() {
-        return Err("請先選取要複製的項目");
+        return Err(if effect == COPY {
+            "請先選取要複製的項目"
+        } else {
+            "請先選取要剪下的項目"
+        });
     }
     // DROPFILES: pFiles、POINT、fNC、fWide，接雙 NUL 結尾的 UTF-16。
     let mut files = vec![0; 20];
@@ -58,18 +79,27 @@ pub fn put(board: &dyn Clipboard, paths: &[PathBuf]) -> Result<()> {
         }
     }
     files.extend([0, 0]);
-    board.write(Data {
+    board.write_marked(Data {
         files,
-        effect: Some(COPY.to_le_bytes().to_vec()),
+        effect: Some(effect.to_le_bytes().to_vec()),
     })
 }
 pub fn get(board: &dyn Clipboard) -> Result<Vec<PathBuf>> {
+    paste(board).map(|v| v.0)
+}
+pub fn paste(board: &dyn Clipboard) -> Result<(Vec<PathBuf>, bool, Option<u32>)> {
+    let seq = board.sequence();
     let data = board.read()?;
+    if seq != board.sequence() {
+        return Err("剪貼簿內容已變更，請重新貼上");
+    }
+    let mut moving = false;
     if let Some(effect) = data.effect {
         let bits = u32::from_le_bytes(effect.get(..4).ok_or(BAD)?.try_into().unwrap());
-        if bits & 2 != 0 || bits & COPY == 0 {
-            return Err("目前只支援複製，請先在檔案總管選擇複製");
+        if bits & (MOVE | COPY) == 0 {
+            return Err("只支援複製與移動");
         }
+        moving = bits & COPY == 0;
     }
     let b = data.files;
     if b.len() < 24 || b[16..20] == [0; 4] {
@@ -91,7 +121,7 @@ pub fn get(board: &dyn Clipboard) -> Result<Vec<PathBuf>> {
             return if paths.is_empty() {
                 Err(EMPTY)
             } else {
-                Ok(paths)
+                Ok((paths, moving, seq))
             };
         }
         paths.push(PathBuf::from(OsString::from_wide(&name)));
@@ -199,7 +229,23 @@ impl Clipboard for System {
             effect,
         })
     }
+    fn sequence(&self) -> Option<u32> {
+        let n = unsafe { GetClipboardSequenceNumber() };
+        (n != 0).then_some(n)
+    }
+    fn clear_if(&self, seq: u32) -> Result<()> {
+        let _guard = open()?;
+        if self.sequence() == Some(seq) {
+            unsafe {
+                EmptyClipboard().map_err(|_| BUSY)?;
+            }
+        }
+        Ok(())
+    }
     fn write(&self, data: Data) -> Result<()> {
+        self.write_marked(data).map(|_| ())
+    }
+    fn write_marked(&self, data: Data) -> Result<Option<u32>> {
         let id = effect()?;
         let list = Block::new(&data.files)?;
         let value = Block::new(data.effect.as_deref().ok_or(BAD)?)?;
@@ -208,7 +254,8 @@ impl Clipboard for System {
             EmptyClipboard().map_err(|_| BUSY)?;
         }
         list.send(DROP)?;
-        value.send(id)
+        value.send(id)?;
+        Ok(self.sequence())
     }
 }
 #[cfg(test)]
@@ -264,7 +311,15 @@ mod tests {
             effect: Some(vec![2, 0, 0, 0]),
         })
         .unwrap();
-        assert!(get(&f).unwrap_err().contains("只支援複製"));
+        assert!(paste(&f).unwrap().1);
+        f.write(Data {
+            files: expected.clone(),
+            effect: Some(vec![3, 0, 0, 0]),
+        })
+        .unwrap();
+        assert!(!paste(&f).unwrap().1);
+        cut(&f, &p).unwrap();
+        assert_eq!(f.read().unwrap().files, expected);
         assert_eq!(f.read().unwrap().effect, Some(vec![2, 0, 0, 0]));
         for i in 0..expected.len() {
             f.write(Data {

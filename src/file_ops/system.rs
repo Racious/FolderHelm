@@ -32,6 +32,7 @@ use windows::Win32::{
 };
 
 pub mod copy;
+pub(crate) mod identity;
 mod recycle;
 pub(crate) use recycle::{Receipt, Recycler, system_recycler};
 
@@ -58,10 +59,24 @@ fn win(e: windows::core::Error) -> Error {
 
 fn key(f: &File, folder: bool) -> Result<Key> {
     file_key(f, folder)
-        .map(|(vol, id, time)| Key(vol, id, time))
+        .map(|(vol, id, time)| {
+            #[cfg(test)]
+            let id = if identity::simulated(f) {
+                id ^ (identity::GENERATION.get() << 96)
+            } else {
+                id
+            };
+            #[cfg(test)]
+            let time = if identity::UPLOADED.get().is_some() && identity::simulated(f) {
+                identity::created(&f.metadata().unwrap())
+            } else {
+                time
+            };
+            Key(vol, id, time)
+        })
         .map_err(|e| match e {
             OpenError::Redirected => Error::Link,
-            OpenError::NotAFile => Error::Changed,
+            OpenError::NotAFile => identity::mismatch(f),
             OpenError::AccessDenied => Error::Denied,
             OpenError::InUse => Error::Busy,
             _ => Error::Other(e.to_string()),
@@ -167,16 +182,24 @@ struct Checked {
 }
 
 fn checked(path: &Path, folder: bool, expected: Option<Key>) -> Result<Checked> {
+    checked_inner(path, folder, expected, true)
+}
+fn checked_inner(
+    path: &Path,
+    folder: bool,
+    expected: Option<Key>,
+    strict: bool,
+) -> Result<Checked> {
     let path = exact(path)?;
     let held = parents(path.parent().ok_or(Error::Protected)?)?;
     let file = open(&path, if expected.is_some() { DELETE.0 } else { 0 })?;
     // 可編輯的原項目不會是連結。同一位置已變成連結時，舊紀錄也不再適用。
     let id = match key(&file, folder) {
-        Err(Error::Link) if expected.is_some() => return Err(Error::Changed),
+        Err(Error::Link) if expected.is_some() => return Err(identity::mismatch(&file)),
         result => result?,
     };
-    if expected.is_some_and(|old| old != id) {
-        return Err(Error::Changed);
+    if strict && expected.is_some_and(|old| old != id) {
+        return Err(identity::mismatch(&file));
     }
     if folder {
         check_protected(id, protected_locations(), folder_key)?;
@@ -341,9 +364,11 @@ impl FileOps for Local {
         if path.file_name().is_some_and(|n| n.to_str().is_none()) {
             return Err(Error::Invalid("原名稱無法以 Unicode 表示"));
         }
-        let id = checked(path, folder, None)?.id;
+        let handle = checked(path, folder, None)?;
+        let id = handle.id;
         Ok(Item {
             path: path.to_owned(),
+            proof: identity::snapshot(&handle.file, path, id, folder)?,
             key: id,
             folder,
         })
@@ -357,6 +382,7 @@ impl FileOps for Local {
         let id = created_key(&directory)?;
         Ok(Item {
             path: parent.join(name),
+            proof: identity::snapshot(&directory, &path, id, true)?,
             key: id,
             folder: true,
         })
@@ -368,7 +394,7 @@ impl FileOps for Local {
         if name.is_empty() || name.contains(['\\', '/', ':', '\0']) || matches!(name, "." | "..") {
             return Err(Error::Invalid("只允許單一名稱"));
         }
-        let target = checked(&item.path, item.folder, Some(item.key))?;
+        let (target, latest) = identity::confirm(item, false)?;
         let path = item.path.with_file_name(name);
         if path.as_os_str() != item.path.as_os_str() {
             let destination = exact(&path)?;
@@ -376,19 +402,16 @@ impl FileOps for Local {
                 guard_links(&target.file, &item.path, &destination)?;
             }
             rename_handle(&target.file, &destination, item.folder)?;
+        } else {
+            return Ok(latest);
         }
-        Ok(Item {
-            path,
-            // 同名重用可能改變建立時間，以仍持有的原控制代碼讀取更新後的值。
-            key: key(&target.file, item.folder)?,
-            folder: item.folder,
-        })
+        Ok(identity::renamed(&latest, path, &target.file))
     }
     fn undo_create(&self, item: &Item) -> Result<()> {
         if !item.folder {
             return Err(Error::Changed);
         }
-        let target = checked(&item.path, true, Some(item.key))?;
+        let (target, _) = identity::confirm(item, true)?;
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: 與身分核對共用同一控制代碼。核心拒絕非空資料夾，不列舉內容。
         unsafe {
@@ -437,6 +460,7 @@ mod tests {
         let item = Item {
             path: path.clone(),
             key: created_key(&file).unwrap(),
+            proof: None,
             folder: true,
         };
         assert!(replace().is_err());

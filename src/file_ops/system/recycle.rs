@@ -21,10 +21,20 @@ pub(crate) struct Receipt {
 }
 
 pub(crate) trait Recycler: Send + Sync {
-    fn check_volume(&self, item: &Item) -> Result<()>;
+    fn check_volume(&self, item: &Item) -> Result<()> {
+        self.check_size(item, 0)
+    }
+    fn check_size(&self, item: &Item, size: u64) -> Result<()>;
     fn inspect(&self, path: &Path, folder: bool) -> Result<Item>;
     fn notify(&self);
-    fn recycle(&self, item: &Item) -> Result<Receipt>;
+    fn recycle(&self, item: &Item) -> Result<Receipt> {
+        self.recycle_checked(item, &mut |_| Ok(()))
+    }
+    fn recycle_checked(
+        &self,
+        item: &Item,
+        verify_before: &mut dyn FnMut(&File) -> Result<()>,
+    ) -> Result<Receipt>;
     fn restore(&self, receipt: &Receipt) -> Result<Item>;
 }
 
@@ -290,9 +300,13 @@ impl<E: Environment> Bin<E> {
     }
 }
 impl<E: Environment> Recycler for Bin<E> {
-    fn check_volume(&self, item: &Item) -> Result<()> {
-        self.checked_bin(&ordinary(&item.path)?, item.key)
-            .map(|_| ())
+    fn check_size(&self, item: &Item, size: u64) -> Result<()> {
+        let bin = self.checked_bin(&ordinary(&item.path)?, item.key)?;
+        if size >= bin.limit {
+            Err(TOO_LARGE)
+        } else {
+            Ok(())
+        }
     }
     fn inspect(&self, path: &Path, folder: bool) -> Result<Item> {
         preflight(&self.0, path)?;
@@ -301,7 +315,11 @@ impl<E: Environment> Recycler for Bin<E> {
     fn notify(&self) {
         self.0.notify()
     }
-    fn recycle(&self, item: &Item) -> Result<Receipt> {
+    fn recycle_checked(
+        &self,
+        item: &Item,
+        verify_before: &mut dyn FnMut(&File) -> Result<()>,
+    ) -> Result<Receipt> {
         let original = preflight(&self.0, &item.path)?;
         let source = checked(&item.path, item.folder, Some(item.key))?;
         let checked_bin = self.checked_bin(&original, source.id)?;
@@ -342,6 +360,7 @@ impl<E: Environment> Recycler for Bin<E> {
                 if !item.folder {
                     guard_links(&source.file, &item.path, &r)?;
                 }
+                verify_before(&source.file)?;
                 rename_handle(&source.file, &r, item.folder)?;
                 Ok(info_key)
             })();
@@ -370,6 +389,7 @@ impl<E: Environment> Recycler for Bin<E> {
                 original: item.clone(),
                 recycled: Item {
                     path: r,
+                    proof: None,
                     key: id,
                     folder: item.folder,
                 },
@@ -401,6 +421,7 @@ impl<E: Environment> Recycler for Bin<E> {
         let _ = cleanup(receipt, &normal);
         Ok(Item {
             path: item.path.clone(),
+            proof: None,
             key: id,
             folder: item.folder,
         })

@@ -36,6 +36,10 @@ pub trait Monitor {
 #[derive(Default, Debug)]
 pub struct Report {
     pub created: Vec<Item>,
+    pub moved: Vec<(Item, Item)>,
+    pub(crate) upload: bool,
+    pub(crate) across: Vec<Across>,
+    pub uncertain: Vec<Item>,
     pub failures: Vec<(PathBuf, Error)>,
     pub cancelled: bool,
     pub incomplete: usize,
@@ -50,14 +54,20 @@ impl Report {
         &mut self,
         temp: &Path,
         id: Option<Key>,
+        portable_data: Option<(u64, u64)>,
         copied: &Result<()>,
     ) -> Result<File> {
         let checked = || -> Result<File> {
             let id = id.ok_or(Error::Invalid("無法確認暫存檔身分，未更名或移除"))?;
             let file = open(temp, DELETE.0)?;
-            if key(&file, false)? != id {
-                return Err(Error::Invalid("暫存檔身分不符，未更名或移除"));
-            }
+            identity::compare(id, key(&file, false)?, portable_data, file_details(&file)?)
+                .map_err(|e| {
+                    if e == Error::Changed {
+                        Error::Invalid("暫存檔身分不符，未更名或移除")
+                    } else {
+                        e
+                    }
+                })?;
             Ok(file)
         };
         match checked() {
@@ -75,8 +85,9 @@ impl Report {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Stamp {
+    portable: bool,
     key: Key,
     size: u64,
     time: u64,
@@ -87,18 +98,36 @@ fn stamp(f: &File, folder: bool) -> Result<Stamp> {
     if m.file_attributes() & CLOUD != 0 {
         return Err(Error::Invalid("略過僅存於雲端的項目"));
     }
+    let portable = identity::portable(f);
+    let id = key(f, folder).map_err(|e| {
+        if portable && matches!(e, Error::Changed | Error::Link) {
+            Error::Unconfirmed
+        } else {
+            e
+        }
+    })?;
+    if portable && id.2 == 0 {
+        return Err(Error::Unconfirmed);
+    }
     Ok(Stamp {
-        key: key(f, folder)?,
+        portable,
+        key: id,
         size: if folder { 0 } else { m.len() },
         time: m.last_write_time(),
         attrs: m.file_attributes(),
     })
 }
-fn verify_source(f: &File, folder: bool, old: Stamp) -> Result<()> {
+fn verify_source(f: &File, folder: bool, old: &mut Stamp) -> Result<()> {
     let now = stamp(f, folder)?;
-    if now.key != old.key || (!folder && (now.time != old.time || now.size != old.size)) {
+    let proof = |s: Stamp| {
+        s.portable
+            .then_some(if folder { None } else { Some((s.size, s.time)) })
+    };
+    identity::compare(old.key, now.key, proof(*old), proof(now))?;
+    if !folder && (now.time != old.time || now.size != old.size) {
         return Err(Error::Changed);
     }
+    *old = now;
     Ok(())
 }
 fn leaf(p: &Path) -> Result<&str> {
@@ -178,11 +207,18 @@ impl SourceParents {
     }
 }
 struct Node {
+    proof: Option<identity::Proof>,
+    direct: bool,
+    skipped: bool,
+    written: std::cell::Cell<Option<Stamp>>,
     path: PathBuf,
     stamp: Stamp,
     children: Option<Vec<Node>>,
 }
 struct Work<'a> {
+    bin: Option<&'a dyn Recycler>,
+    same_volume: fn(Key, Key) -> bool,
+    moving: bool,
     monitor: &'a mut dyn Monitor,
     progress: Progress,
     report: Report,
@@ -257,9 +293,30 @@ impl Work<'_> {
         self.progress.count += 1;
         self.progress.total = self.progress.total.saturating_add(stamp.size);
         Ok(Node {
+            direct: false,
+            proof: None,
+            skipped: false,
+            written: Default::default(),
             path,
             stamp,
             children,
+        })
+    }
+    fn direct_node(&mut self, path: &Path, to: &Path, folder: bool, file: &File) -> Result<Node> {
+        check_length(to)?;
+        if folder {
+            lengths(path, to, &mut || self.tick())?;
+        }
+        let stamp = stamp(file, folder)?;
+        self.progress.count += 1;
+        Ok(Node {
+            direct: true,
+            proof: identity::snapshot(file, path, stamp.key, folder)?,
+            skipped: false,
+            written: Default::default(),
+            path: path.into(),
+            stamp,
+            children: folder.then(Vec::new),
         })
     }
     fn plan(
@@ -285,13 +342,19 @@ impl Work<'_> {
                 let folder = fs::symlink_metadata(&path)?.is_dir();
                 let f = open(&path, if folder { FILE_LIST_DIRECTORY.0 } else { 0 })?;
                 let source = key(&f, folder)?;
+                if self.moving && folder {
+                    check_protected(source, protected_locations(), folder_key)?;
+                }
+                if self.moving && same {
+                    return Err(Error::Invalid("項目已在此資料夾"));
+                }
                 if folder && dest_keys.contains(&source) {
                     return Err(Error::Invalid("不能貼到自己或子資料夾"));
                 }
                 let target = dest.join(name);
-                Ok((path, folder, same, target, f))
+                Ok((path, folder, same, target, f, source))
             };
-            let (p, folder, same, mut target, _source) = match prepare() {
+            let (p, folder, same, mut target, source_file, volume) = match prepare() {
                 Ok(x) => x,
                 Err(e) => {
                     self.fail(&path, e);
@@ -330,13 +393,14 @@ impl Work<'_> {
                         .ok_or(Error::Changed)?
                 };
                 let ext = &leaf(&p)?[stem.len()..];
-                for i in 1..=999 {
+                for i in (if self.moving { 2 } else { 1 })..=999 {
                     let suffix = if i == 1 {
                         String::new()
                     } else {
                         format!(" ({i})")
                     };
-                    let candidate = dest.join(format!("{stem} - 複製{suffix}{ext}"));
+                    let marker = if self.moving { "" } else { " - 複製" };
+                    let candidate = dest.join(format!("{stem}{marker}{suffix}{ext}"));
                     check_length(&candidate)?;
                     if !occupied(&candidate)? {
                         return Ok(Some(candidate));
@@ -359,8 +423,18 @@ impl Work<'_> {
                     continue;
                 }
             }
-            match self.scan(&p, &target) {
-                Ok(node) => {
+            let failures = self.report.failures.len();
+            let direct = self.moving && (self.same_volume)(volume, *dest_keys.last().unwrap());
+            let node = if direct {
+                self.direct_node(&p, &target, folder, &source_file)
+            } else if self.moving && self.bin.is_none() {
+                Err(Error::Invalid("來源與目的磁碟不同"))
+            } else {
+                self.scan(&p, &target)
+            };
+            match node {
+                Ok(mut node) => {
+                    node.skipped = failures != self.report.failures.len();
                     names.insert(leaf(&target)?.to_uppercase());
                     plans.push((node, target))
                 }
@@ -378,18 +452,26 @@ struct Transfer<'a, 'b> {
     work: &'a mut Work<'b>,
     base: u64,
     size: u64,
-    source: Key,
+    source: Stamp,
+    held: Option<File>,
     dest: Option<Key>,
     error: Option<Error>,
 }
-fn callback_key(h: HANDLE) -> Result<Key> {
+fn file_details(f: &File) -> Result<Option<(u64, u64)>> {
+    if !identity::portable(f) {
+        return Ok(None);
+    }
+    let m = f.metadata()?;
+    Ok(Some((m.len(), m.last_write_time())))
+}
+fn callback_file(h: HANDLE) -> Result<File> {
     use std::os::windows::io::BorrowedHandle;
     if h.is_invalid() {
         return Err(Error::Changed);
     }
     // SAFETY: CopyFile2 的串流控制代碼僅在回呼內借用，不接管其所有權。
     let borrowed = unsafe { BorrowedHandle::borrow_raw(h.0) };
-    key(&File::from(borrowed.try_clone_to_owned()?), false)
+    Ok(File::from(borrowed.try_clone_to_owned()?))
 }
 impl Transfer<'_, '_> {
     fn message(&mut self, msg: &COPYFILE2_MESSAGE) -> Result<()> {
@@ -397,14 +479,28 @@ impl Transfer<'_, '_> {
             COPYFILE2_CALLBACK_STREAM_STARTED => {
                 // SAFETY: 僅讀取訊息類型對應的 union 成員。
                 let s = unsafe { msg.Info.StreamStarted };
-                let k = callback_key(s.hDestinationFile)?;
-                if self.dest.is_some_and(|prev| prev != k) {
-                    return Err(Error::Changed);
+                let destination = callback_file(s.hDestinationFile)?;
+                let k = key(&destination, false)?;
+                if let Some(prev) = self.dest {
+                    let prior = self.held.as_ref().map(file_details).transpose()?.flatten();
+                    identity::compare(prev, k, prior, file_details(&destination)?)?;
+                }
+                // 保留非 NTFS 的控制代碼，等 CopyFile2 結束才讀最終大小和修改時間。
+                if identity::portable(&destination) {
+                    self.held = Some(destination)
                 }
                 self.dest = Some(k);
-                if callback_key(s.hSourceFile)? != self.source {
-                    return Err(Error::Changed);
-                }
+                let source = callback_file(s.hSourceFile)?;
+                let current = key(&source, false)?;
+                identity::compare(
+                    self.source.key,
+                    current,
+                    self.source
+                        .portable
+                        .then_some((self.source.size, self.source.time)),
+                    file_details(&source)?,
+                )?;
+                self.source.key = current;
             }
             COPYFILE2_CALLBACK_CHUNK_FINISHED => {
                 let total = unsafe { msg.Info.ChunkFinished.uliTotalBytesTransferred };
@@ -477,7 +573,7 @@ fn attributes(dir: &File, attrs: u32) -> Result<()> {
     .map_err(win)
 }
 impl Work<'_> {
-    fn file(&mut self, n: &Node, to: &Path, source: &File) -> Result<Key> {
+    fn file(&mut self, n: &mut Node, to: &Path, source: &File) -> Result<Key> {
         let temp = to.with_file_name(format!(
             ".folderhelm-{:032x}.partial",
             GUID::new().map_err(win)?.to_u128()
@@ -487,7 +583,8 @@ impl Work<'_> {
             work: self,
             base,
             size: n.stamp.size,
-            source: n.stamp.key,
+            source: n.stamp,
+            held: None,
             dest: None,
             error: None,
         };
@@ -508,13 +605,21 @@ impl Work<'_> {
         .map_err(win);
         let result = transfer.error.take().map_or(copied, Err);
         let id = transfer.dest;
-        let file = self.report.reopen_partial(&temp, id, &result)?;
+        n.stamp = transfer.source;
+        let details = transfer
+            .held
+            .take()
+            .map(|f| file_details(&f))
+            .transpose()
+            .inspect_err(|_| self.report.possible_partial = true)?
+            .flatten();
+        let file = self.report.reopen_partial(&temp, id, details, &result)?;
         let commit = || -> Result<()> {
             result?;
             self.tick()?;
-            verify_source(source, false, n.stamp)?;
+            verify_source(source, false, &mut n.stamp)?;
             if file.metadata()?.len() != n.stamp.size {
-                return Err(Error::Changed);
+                return Err(identity::mismatch(&file));
             }
             guard_links(&file, &temp, to)?;
             rename_handle(&file, to, false)
@@ -530,9 +635,12 @@ impl Work<'_> {
             return Err(e);
         }
         self.progress.bytes = base + n.stamp.size;
+        if self.moving {
+            n.written.set(Some(stamp(&file, false)?));
+        }
         key(&file, false)
     }
-    fn write(&mut self, n: &Node, to: &Path, roots: Option<&mut SourceParents>) -> Result<()> {
+    fn write(&mut self, n: &mut Node, to: &Path, roots: Option<&mut SourceParents>) -> Result<()> {
         self.progress.name = leaf(&n.path)?.to_owned();
         self.tick()?;
         let folder = n.children.is_some();
@@ -548,13 +656,14 @@ impl Work<'_> {
                 FILE_GENERIC_READ.0
             },
         )?;
-        verify_source(&f, folder, n.stamp)?;
+        verify_source(&f, folder, &mut n.stamp)?;
         let record = |key| Item {
+            proof: None,
             path: ordinary(to),
             key,
             folder,
         };
-        if let Some(children) = &n.children {
+        if let Some(children) = &mut n.children {
             let dir = create_directory(to, true)?;
             let id = created_key(&dir)?;
             if top {
@@ -571,12 +680,15 @@ impl Work<'_> {
                 if child.path.parent() != Some(n.path.as_path()) {
                     return Err(Error::Changed);
                 }
-                verify_source(&f, true, n.stamp)?;
+                verify_source(&f, true, &mut n.stamp)?;
                 if let Err(e) = self.write(child, &path, None) {
                     self.write_failure(&child.path, &path, e)
                 }
             }
             attributes(&dir, n.stamp.attrs)?;
+            if self.moving {
+                n.written.set(Some(stamp(&dir, true)?));
+            }
         } else {
             let base = self.progress.bytes;
             let id = self
@@ -611,11 +723,32 @@ impl Work<'_> {
             return Err(SPACE);
         }
         let mut roots = SourceParents::default();
-        for (n, to) in plans {
+        for (mut n, to) in plans {
             if self.stop {
                 break;
             }
-            if let Err(e) = self.write(&n, &to, Some(&mut roots)) {
+            if n.direct {
+                self.progress.name = leaf(&n.path)?.to_string();
+                let before = Item {
+                    path: ordinary(&n.path),
+                    key: n.stamp.key,
+                    proof: n.proof.clone(),
+                    folder: n.children.is_some(),
+                };
+                match relocate(&before, &to, &mut || self.tick()) {
+                    Ok(after) => {
+                        self.report.moved.push((before, after.clone()));
+                        self.report.created.push(after);
+                        self.progress.done += 1;
+                        self.success += 1;
+                    }
+                    Err(e) => self.write_failure(&n.path, &to, e),
+                }
+            } else if let Some(bin) = self.bin {
+                if let Err(e) = self.cross(&mut n, &to, bin, &mut roots) {
+                    self.write_failure(&n.path, &to, e)
+                }
+            } else if let Err(e) = self.write(&mut n, &to, Some(&mut roots)) {
                 self.write_failure(&n.path, &to, e)
             }
         }
@@ -623,7 +756,23 @@ impl Work<'_> {
     }
 }
 pub fn copy(paths: Vec<PathBuf>, destination: &Path, monitor: &mut dyn Monitor) -> Report {
+    execute(paths, destination, monitor, false, None, same_disk)
+}
+pub fn move_local(paths: Vec<PathBuf>, destination: &Path, monitor: &mut dyn Monitor) -> Report {
+    execute(paths, destination, monitor, true, None, same_disk)
+}
+fn execute(
+    paths: Vec<PathBuf>,
+    destination: &Path,
+    monitor: &mut dyn Monitor,
+    moving: bool,
+    bin: Option<&dyn Recycler>,
+    same_volume: fn(Key, Key) -> bool,
+) -> Report {
     let mut w = Work {
+        bin,
+        same_volume,
+        moving,
         monitor,
         progress: Progress {
             scanning: true,
@@ -682,6 +831,9 @@ mod tests {
         for full in [false, true] {
             let mut go = Go;
             let mut work = Work {
+                bin: None,
+                same_volume: same_disk,
+                moving: false,
                 monitor: &mut go,
                 progress: Progress {
                     scanning: true,
@@ -727,28 +879,281 @@ fn partial_warning() {
     let mut report = Report::default();
     report.failures.push((root.join("other"), Error::Missing));
     assert_eq!(
-        report.reopen_partial(&temp, Some(id), &Ok(())).unwrap_err(),
+        report
+            .reopen_partial(&temp, Some(id), None, &Ok(()))
+            .unwrap_err(),
         Error::Busy
     );
     assert!(report.partial_warning().unwrap().contains(".partial"));
     drop(held);
     for expected in [None, Some(Key(0, 0, 0))] {
         let mut r = Report::default();
-        assert!(r.reopen_partial(&temp, expected, &Ok(())).is_err());
+        assert!(r.reopen_partial(&temp, expected, None, &Ok(())).is_err());
         assert!(r.partial_warning().is_some());
     }
     assert_eq!(fs::read(&temp).unwrap(), b"unchanged");
     let mut clean = Report::default();
-    drop(clean.reopen_partial(&temp, Some(id), &Ok(())).unwrap());
+    drop(
+        clean
+            .reopen_partial(&temp, Some(id), None, &Ok(()))
+            .unwrap(),
+    );
     fs::remove_file(&temp).unwrap();
     assert_eq!(
         clean
-            .reopen_partial(&temp, Some(id), &Err(CANCEL))
+            .reopen_partial(&temp, Some(id), None, &Err(CANCEL))
             .unwrap_err(),
         CANCEL
     );
     assert!(clean.partial_warning().is_none());
-    assert!(clean.reopen_partial(&temp, Some(id), &Ok(())).is_err());
+    assert!(
+        clean
+            .reopen_partial(&temp, Some(id), None, &Ok(()))
+            .is_err()
+    );
     assert!(clean.partial_warning().is_some());
     fs::remove_dir(&root).unwrap();
+}
+
+// 同碟整棵改名，不跟進內部連結，也不要求雲端檔下載。
+fn lengths(from: &Path, to: &Path, tick: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    for entry in fs::read_dir(from)? {
+        tick()?;
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        check_length(&dest)?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            let dir = open(&entry.path(), FILE_LIST_DIRECTORY.0)?;
+            key(&dir, true)?;
+            lengths(&entry.path(), &dest, tick)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn relocate(
+    item: &Item,
+    to: &Path,
+    tick: &mut dyn FnMut() -> Result<()>,
+) -> Result<Item> {
+    let from = local(&item.path)?;
+    let to = exact(to)?;
+    check_length(&to)?;
+    let parent = local(to.parent().ok_or(Error::Protected)?).map_err(|e| {
+        if e == Error::Missing {
+            Error::MissingParent
+        } else {
+            e
+        }
+    })?;
+    let held = parents(&parent)?;
+    let (source, latest) = identity::confirm(item, false)?;
+    let dest = key(held.last().ok_or(Error::Protected)?, true)?;
+    if dest.0 != source.id.0 {
+        return Err(if item.proof.is_some() {
+            Error::Unconfirmed
+        } else {
+            Error::Changed
+        });
+    }
+    if item.folder {
+        for dir in &held {
+            if key(dir, true)? == source.id {
+                return Err(Error::Invalid("不能移到自己或子資料夾"));
+            }
+        }
+        lengths(&from, &to, tick)?;
+    }
+    tick()?;
+    match entry_name(&to) {
+        Ok(_) => return Err(Error::Exists),
+        Err(Error::Missing) => (),
+        Err(e) => return Err(e),
+    }
+    if !item.folder {
+        guard_links(&source.file, &from, &to)?
+    }
+    rename_handle(&source.file, &to, item.folder)?;
+    Ok(identity::renamed(&latest, ordinary(&to), &source.file))
+}
+
+fn same_disk(a: Key, b: Key) -> bool {
+    a.0 == b.0
+}
+pub(crate) fn move_items(
+    paths: Vec<PathBuf>,
+    dest: &Path,
+    monitor: &mut dyn Monitor,
+    bin: &dyn Recycler,
+) -> Report {
+    execute(paths, dest, monitor, true, Some(bin), same_disk)
+}
+#[cfg(test)]
+pub(crate) fn simulated_cross(
+    paths: Vec<PathBuf>,
+    dest: &Path,
+    monitor: &mut dyn Monitor,
+    bin: &dyn Recycler,
+) -> Report {
+    execute(paths, dest, monitor, true, Some(bin), |_, _| false)
+}
+
+#[derive(Debug)]
+pub(crate) struct Across {
+    pub stored: Receipt,
+    pub live: Item,
+    pub original: Tree,
+    pub duplicate: Tree,
+}
+#[derive(Debug)]
+pub(crate) struct Tree {
+    stamp: Stamp,
+    children: Option<Vec<(OsString, Tree)>>,
+}
+impl Node {
+    fn snapshot(&self, destination: bool) -> Result<Tree> {
+        let stamp = if destination {
+            self.written.get().ok_or(Error::Changed)?
+        } else {
+            self.stamp
+        };
+        let children = self
+            .children
+            .as_ref()
+            .map(|v| {
+                v.iter()
+                    .map(|n| {
+                        Ok((
+                            n.path.file_name().ok_or(Error::Changed)?.to_owned(),
+                            n.snapshot(destination)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(Tree { stamp, children })
+    }
+    fn bytes(&self) -> u64 {
+        self.children
+            .iter()
+            .flatten()
+            .fold(self.stamp.size, |v, n| v.saturating_add(n.bytes()))
+    }
+}
+impl Tree {
+    pub(crate) fn is_portable(&self) -> bool {
+        self.stamp.portable
+    }
+    pub(crate) fn rekey(&mut self, old: Key, new: Key) {
+        if self.stamp.key == old {
+            self.stamp.key = new
+        }
+        for (_, child) in self.children.iter_mut().flatten() {
+            child.rekey(old, new)
+        }
+    }
+    pub(crate) fn verify(&mut self, item: &Item) -> Result<()> {
+        let path = local(&item.path)?;
+        let _held = parents(path.parent().ok_or(Error::Protected)?)?;
+        self.verify_at(
+            &path,
+            &open(
+                &path,
+                if item.folder {
+                    FILE_LIST_DIRECTORY.0
+                } else {
+                    0
+                },
+            )?,
+        )
+    }
+    pub(crate) fn verify_at(&mut self, path: &Path, file: &File) -> Result<()> {
+        let folder = self.children.is_some();
+        verify_source(file, folder, &mut self.stamp)?;
+        let mismatch = if self.stamp.portable {
+            Error::Unconfirmed
+        } else {
+            Error::Changed
+        };
+        if let Some(children) = &mut self.children {
+            let mut names = fs::read_dir(path)?
+                .map(|e| e.map(|x| x.file_name()))
+                .collect::<io::Result<HashSet<_>>>()?;
+            if names.len() != children.len() {
+                return Err(mismatch);
+            }
+            for (name, child) in children {
+                if !names.remove(name) {
+                    return Err(mismatch);
+                }
+                let p = path.join(name);
+                let held = open(
+                    &p,
+                    if child.children.is_some() {
+                        FILE_LIST_DIRECTORY.0
+                    } else {
+                        0
+                    },
+                )?;
+                child.verify_at(&p, &held)?;
+            }
+        }
+        verify_source(file, folder, &mut self.stamp)
+    }
+}
+impl Work<'_> {
+    fn cross(
+        &mut self,
+        n: &mut Node,
+        to: &Path,
+        bin: &dyn Recycler,
+        roots: &mut SourceParents,
+    ) -> Result<()> {
+        let source = Item {
+            path: ordinary(&n.path),
+            proof: None,
+            folder: n.children.is_some(),
+            key: n.stamp.key,
+        };
+        let allowed = bin.check_size(&source, n.bytes());
+        let prior = self.report.failures.len();
+        self.write(n, to, Some(roots))?;
+        if n.skipped || self.stop || self.report.failures.len() != prior {
+            return Ok(());
+        }
+        self.tick()?;
+        allowed?;
+        let mut live = self.report.created.last().ok_or(Error::Changed)?.clone();
+        let mut original = n.snapshot(false)?;
+        let mut duplicate = n.snapshot(true)?;
+        let receipt = bin.recycle_checked(&source, &mut |file| {
+            self.tick()?;
+            duplicate.verify(&live)?;
+            original.verify_at(&n.path, file)
+        });
+        match receipt {
+            Ok(stored) => {
+                live.key = duplicate.stamp.key;
+                self.report.created.last_mut().unwrap().key = live.key;
+                self.report.moved.push((source, live.clone()));
+                self.report.upload |= duplicate.is_portable();
+                self.report.across.push(Across {
+                    stored,
+                    live,
+                    original,
+                    duplicate,
+                });
+                bin.notify();
+                Ok(())
+            }
+            Err(Error::UnverifiedMove) => {
+                self.report.uncertain.push(source);
+                self.stop = true;
+                bin.notify();
+                Err(Error::UnverifiedMove)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }

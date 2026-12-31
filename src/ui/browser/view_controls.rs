@@ -450,9 +450,17 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let count = self.count_label();
-        let notice = self.notice().cloned();
+        let mut notice = self.notice().cloned();
+        let upload = notice
+            .as_ref()
+            .and_then(|text| text.strip_suffix(super::copy::UPLOAD))
+            .map(|text| SharedString::from(text.to_owned()));
+        let warn = upload.is_some();
+        if warn {
+            notice = upload
+        }
         let roomy = !window_is_compact(window) && notice.is_none();
-        div()
+        let bar = div()
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -515,7 +523,30 @@ impl Pane {
                         .child("Ctrl + 滾輪切換檢視"),
                 )
             })
-            .child(self.render_zoom(cx))
+            .child(self.render_zoom(cx));
+        if !warn {
+            return bar.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .child(
+                div()
+                    .id("upload-warning")
+                    .debug_selector(|| "upload-warning".into())
+                    .role(Role::Status)
+                    .aria_label(super::copy::UPLOAD)
+                    .px(px(17.))
+                    .py(px(6.))
+                    .text_size(px(13.))
+                    .bg(theme::field())
+                    .text_color(theme::accent())
+                    .child(super::copy::UPLOAD),
+            )
+            .child(bar)
+            .into_any_element()
     }
 
     fn render_zoom(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

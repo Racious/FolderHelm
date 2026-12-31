@@ -20,6 +20,7 @@ pub(super) struct Files {
     pub(super) history: History,
     pub(super) busy: bool,
     pub(super) clipboard: Option<Arc<dyn crate::file_ops::clipboard::Clipboard>>,
+    pub(super) cut: Option<Arc<super::copy::Cut>>,
     pub(super) job: Option<super::copy::Job>,
 }
 
@@ -30,6 +31,7 @@ pub(super) struct Edit {
 }
 
 pub(super) struct Editor {
+    pub(super) cut: Option<Arc<super::copy::Cut>>,
     pub can_trash: bool,
     pub clipboard: Option<Arc<dyn crate::file_ops::clipboard::Clipboard>>,
     pub trash_question: Option<Vec<Prepared>>,
@@ -48,6 +50,7 @@ impl Editor {
         let input = cx.new(|cx| TextInput::new("重新命名", "輸入新名稱", cx).compact());
         cx.subscribe_in(&input, window, Pane::on_name).detach();
         Self {
+            cut: None,
             can_trash: false,
             clipboard: None,
             trash_question: None,
@@ -108,6 +111,18 @@ impl Pane {
             return false;
         }
         let k = &event.keystroke;
+        use super::copy::Transfer;
+        if k.key == "escape" && !k.modifiers.modified() && self.edit.cut.is_some() {
+            if !event.is_held {
+                if !self.listing.filter().is_empty() {
+                    self.clear_filter(cx)
+                } else {
+                    cx.emit(Transfer::Cancel)
+                }
+            }
+            cx.stop_propagation();
+            return true;
+        }
         if k.key == "f2" && !k.modifiers.modified() {
             if !event.is_held {
                 self.rename_selected(cx)
@@ -134,9 +149,13 @@ impl Pane {
             return false;
         }
         match (k.key.as_str(), shift) {
-            ("c" | "v", false) if self.edit.clipboard.is_some() => {
+            ("c" | "x" | "v", false) if self.edit.clipboard.is_some() => {
                 if !event.is_held {
-                    cx.emit(super::copy::Transfer(k.key == "v"))
+                    cx.emit(match k.key.as_str() {
+                        "x" => Transfer::Cut,
+                        "v" => Transfer::Paste,
+                        _ => Transfer::Copy,
+                    })
                 }
             }
             ("n", true) => {
@@ -407,6 +426,9 @@ pub(super) fn failure_name(path: &Path) -> String {
 }
 
 fn describe(action: &Action, change: &Change) -> String {
+    if change.after.as_ref().is_some_and(Item::unverified) {
+        return "已改名，但無法確認，未加入復原。".into();
+    }
     let name = |item: &Item| crate::open::visible(item.path.file_name().unwrap());
     let detail = match (&change.before, &change.after) {
         (Some(a), Some(b)) => format!("將『{}』改名為『{}』", name(a), name(b)),
@@ -488,21 +510,33 @@ impl Browser {
         let location = source.read(cx).location.clone();
         let mut request = request.clone();
         let bin = self.files.recycler.clone();
+        let moving = matches!(request, Request::Run(Action::Undo | Action::Redo))
+            && self
+                .files
+                .history
+                .move_count(matches!(request, Request::Run(Action::Redo)))
+                .is_some();
         let progress = match &request {
             Request::Prepare(v) => Some(("檢查", v.len())),
             Request::Trash(v) => Some(("移到資源回收筒", v.len())),
             Request::Run(action @ (Action::Undo | Action::Redo)) => {
                 let redo = matches!(action, Action::Redo);
-                self.files.history.trash_count(redo).map(|n| {
-                    (
-                        if self.files.history.restores(redo) {
-                            "還原"
-                        } else {
-                            "移到資源回收筒"
-                        },
-                        n,
-                    )
-                })
+                self.files
+                    .history
+                    .move_count(redo)
+                    .map(|n| (if redo { "重做移動" } else { "復原移動" }, n))
+                    .or_else(|| {
+                        self.files.history.trash_count(redo).map(|n| {
+                            (
+                                if self.files.history.restores(redo) {
+                                    "還原"
+                                } else {
+                                    "移到資源回收筒"
+                                },
+                                n,
+                            )
+                        })
+                    })
             }
             _ => None,
         };
@@ -511,7 +545,7 @@ impl Browser {
                 p.message(format!("正在{verb}，共 {n} 個項目…"), cx)
             });
         }
-        if bin.is_none() && matches!(request, Request::Run(_)) && progress.is_some() {
+        if !moving && bin.is_none() && matches!(request, Request::Run(_)) && progress.is_some() {
             if matches!(request, Request::Run(Action::Undo)) {
                 self.files.history.discard_unavailable_copy()
             }
@@ -532,6 +566,9 @@ impl Browser {
                         ))),
                         Request::Trash(items) => Ok(Outcome::Batch(
                             history.trash(bin.as_deref().unwrap(), std::mem::take(items)),
+                        )),
+                        Request::Run(action) if moving => Ok(Outcome::Batch(
+                            history.replay_moves(bin.as_deref(), matches!(action, Action::Redo)),
                         )),
                         Request::Run(action) if progress.is_some() => Ok(Outcome::Batch(
                             history
@@ -584,6 +621,11 @@ impl Browser {
                             }
                         }),
                         Ok(Outcome::Batch(batch)) => {
+                            let arrivals = Batch {
+                                restoring: true,
+                                moved: batch.arrived.clone(),
+                                ..Default::default()
+                            };
                             let recipient = browser
                                 .panes()
                                 .find(|p| *p == &source)
@@ -595,6 +637,13 @@ impl Browser {
                                         pane == &source && p.location == location,
                                         cx,
                                     );
+                                    if !arrivals.moved.is_empty() {
+                                        p.trash_changed(
+                                            &arrivals,
+                                            pane == &source && p.location == location,
+                                            cx,
+                                        )
+                                    }
                                     if pane == recipient {
                                         p.message(
                                             super::trash::describe(
@@ -657,7 +706,10 @@ impl Browser {
                             if browser.panes().any(|p| p == &source) {
                                 source.update(cx, |p, cx| {
                                     if p.edit.epoch == epoch {
-                                        if matches!(e.reason, Error::Changed | Error::Missing) {
+                                        if matches!(
+                                            e.reason,
+                                            Error::Changed | Error::Unconfirmed | Error::Missing
+                                        ) {
                                             p.edit.cancel()
                                         } else if p.edit.current.is_some() {
                                             p.edit.focus = true
