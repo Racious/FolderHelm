@@ -92,6 +92,7 @@ impl Case {
             report: Report::default(),
             stop: false,
             success: 0,
+            problem: None,
             space: None,
             full: false,
         };
@@ -379,10 +380,75 @@ fn folder_streams_and_listing_are_refused() {
         }
     }
     // 複製前就有的資料夾串流不會被複製，同樣拒絕。
+    // 正式流程會更早拒絕，這裡略過該檢查，單獨確認這一層仍會攔下。
     let case = Case::new();
     fs::create_dir(case.from("d")).unwrap();
     fs::write(ads(&case.from("d"), "note"), "x").unwrap();
-    assert_eq!(case.refused(&case.copy("d")), FOLDER_DATA);
+    let copied = probe(|_, _| Answer::Empty, || case.copy("d"));
+    assert_eq!(case.refused(&copied), FOLDER_DATA);
+    // 不略過時，正式流程不交出複本，也不在目的建立資料夾。
+    let case = Case::new();
+    fs::create_dir(case.from("d")).unwrap();
+    fs::write(ads(&case.from("d"), "note"), "x").unwrap();
+    assert_eq!(case.copy_with("d", |_| true).err(), Some(UNFINISHED));
+    assert!(!case.to("d").exists());
+    assert_eq!(fs::read(ads(&case.from("d"), "note")).unwrap(), b"x");
+}
+
+#[test]
+fn folder_data_is_never_assumed_absent() {
+    let named = |names: &[(&str, u64)]| {
+        Listed::Streams(names.iter().map(|(n, s)| ((*n).into(), *s)).collect())
+    };
+    // 名單可信時以名單為準，不受磁碟旗標影響。
+    for supported in [Some(true), Some(false), None] {
+        for (listed, found) in [
+            (named(&[]), false),
+            (named(&[(MAIN, 0)]), false),
+            (named(&[(MAIN, 1)]), true),
+            (named(&[(":a:$DATA", 0)]), true),
+            (named(&[(MAIN, 0), (":中📎:$DATA", 9)]), true),
+        ] {
+            assert_eq!(has_data(listed, || supported), Ok(found));
+        }
+        // 查詢失敗而沒有名單時，只接受磁碟明確表示不支援。
+        for error in [Error::Denied, Error::Unconfirmed] {
+            let expected = if supported == Some(false) {
+                Ok(false)
+            } else {
+                Err(UNKNOWN_DATA)
+            };
+            assert_eq!(has_data(Listed::Failed(error), || supported), expected);
+        }
+        // 有名單卻不可信時，磁碟是否支援都無法確認。
+        for bad in [
+            Listed::Broken(Error::Unconfirmed),
+            named(&[("", 0)]),
+            named(&[(":a", 0)]),
+            named(&[(":a:$DATA", 0), ("a:$DATA", 0)]),
+        ] {
+            assert_eq!(has_data(bad, || supported), Err(UNKNOWN_DATA));
+        }
+    }
+    // 真實 NTFS 資料夾回報支援，而且沒有串流時是可信的空名單。
+    let case = Case::new();
+    let dir = open(&case.0, 0).unwrap();
+    assert_eq!(named_streams(&dir), Some(true));
+    assert_eq!(query_streams(&dir), Listed::Streams(vec![]));
+    // 空裝置不是檔案，系統真的無法列舉，屬於沒有名單。
+    let device = File::open("NUL").unwrap();
+    let answer = query_streams(&device);
+    assert!(matches!(answer, Listed::Failed(_)), "{answer:?}");
+    // 系統表示還有更多內容時，不得歸為沒有名單。
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA};
+    assert!(matches!(
+        unanswered(ERROR_MORE_DATA.into()),
+        Listed::Broken(_)
+    ));
+    assert!(matches!(
+        unanswered(ERROR_INVALID_PARAMETER.into()),
+        Listed::Failed(_)
+    ));
 }
 
 #[test]
@@ -707,6 +773,104 @@ fn malformed_system_answers_are_refused() {
     ] {
         assert_eq!(parse_streams(&bad), None);
     }
+}
+
+/// 依序寫入一筆記錄：位置、下一筆位移、宣告的名稱長度、大小、實際寫入的名稱。
+type Raw<'a> = (usize, u32, u32, i64, &'a str);
+/// 與系統回覆相同的清零緩衝區。
+fn raw(records: &[Raw]) -> Vec<u8> {
+    let mut b = vec![0; 4096];
+    for &(at, next, len, size, name) in records {
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        b[at..at + 4].copy_from_slice(&next.to_le_bytes());
+        b[at + 4..at + 8].copy_from_slice(&len.to_le_bytes());
+        b[at + 8..at + 16].copy_from_slice(&size.to_le_bytes());
+        b[at + 24..at + 24 + name.len()].copy_from_slice(&name);
+    }
+    b
+}
+/// 從原始回覆解析後再判定，不以既定的名單取代任何一步。
+#[test]
+fn raw_folder_answers_must_be_trusted() {
+    let main = (0, 0, 14, 0, MAIN);
+    let mut odd = raw(&[(0, 0, 15, 0, MAIN)]);
+    odd[38] = 0x41;
+    let parsed: [(&str, Vec<u8>, bool); 4] = [
+        ("單一空主串流", raw(&[main]), false),
+        ("非空主串流", raw(&[(0, 0, 14, 1, MAIN)]), true),
+        ("零長具名", raw(&[(0, 0, 16, 0, ":a:$DATA")]), true),
+        (
+            "主串流與零長具名",
+            raw(&[(0, 40, 14, 0, MAIN), (40, 0, 16, 0, ":a:$DATA")]),
+            true,
+        ),
+    ];
+    let untrusted = [
+        ("名稱長度為奇數", odd),
+        (
+            "具名的長度為奇數",
+            raw(&[(0, 40, 14, 0, MAIN), (40, 0, 17, 0, ":a:$DATA")]),
+        ),
+        ("長度只有一個位元組", raw(&[(0, 0, 1, 0, MAIN)])),
+        ("名稱長度為零", raw(&[(0, 0, 0, 0, MAIN)])),
+        ("名稱超出緩衝區", raw(&[(0, 0, 4074, 0, MAIN)])),
+        ("大小為負", raw(&[(0, 0, 14, -1, MAIN)])),
+        ("下一筆落在標頭內", raw(&[(0, 8, 14, 0, MAIN)])),
+        (
+            "下一筆與名稱重疊",
+            raw(&[(0, 40, 24, 0, ":abcdef:$DAT"), (40, 0, 14, 0, MAIN)]),
+        ),
+        (
+            "下一筆未對齊",
+            raw(&[(0, 42, 14, 0, MAIN), (42, 0, 14, 0, MAIN)]),
+        ),
+        ("下一筆超出緩衝區", raw(&[(0, 4096, 14, 0, MAIN)])),
+        (
+            "重複的空主串流",
+            raw(&[(0, 40, 14, 0, MAIN), (40, 0, 14, 0, MAIN)]),
+        ),
+        (
+            "兩筆緊鄰，重複主串流不掩蓋具名",
+            raw(&[
+                (0, 40, 16, 0, ":a:$DATA"),
+                (40, 40, 14, 0, MAIN),
+                (80, 0, 14, 0, MAIN),
+            ]),
+        ),
+        (
+            "有效具名在前，損壞在後",
+            raw(&[(0, 40, 16, 0, ":a:$DATA"), (40, 0, 15, 0, MAIN)]),
+        ),
+        (
+            "損壞在前，有效具名在後",
+            raw(&[(0, 40, 15, 0, MAIN), (40, 0, 16, 0, ":a:$DATA")]),
+        ),
+    ];
+    let mut wrong = vec![];
+    // 重複由分類判斷，其餘在解析時就整份拒絕。
+    for (what, bytes) in &untrusted {
+        let listed = parse_streams(bytes);
+        if listed.is_some() != what.contains("重複") {
+            wrong.push(format!("解析 {what}: {listed:?}"));
+        }
+    }
+    for supported in [Some(true), None, Some(false)] {
+        let mut check = |what: &str, bytes: &[u8], expected: Result<bool>| {
+            let found = has_data(read_streams(bytes), || supported);
+            println!("{supported:?} {what}: {found:?}，預期 {expected:?}");
+            if found != expected {
+                wrong.push(format!("{supported:?} {what}: {found:?}"));
+            }
+        };
+        for (what, bytes, expected) in &parsed {
+            check(what, bytes, Ok(*expected));
+        }
+        for (what, bytes) in &untrusted {
+            // 系統回報了名單卻無法相信，磁碟是否支援都不能當成沒有。
+            check(what, bytes, Err(UNKNOWN_DATA));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// 改寫一個位元組並還原修改時間。被鎖住時不更動任何內容。

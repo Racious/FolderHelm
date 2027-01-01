@@ -174,3 +174,63 @@ fn attributes_and_junction() {
     assert_eq!(fs::read(t.0.join("outside/a")).unwrap(), b"safe");
     assert!(d.join("tree/alias").exists());
 }
+/// 同磁碟改名不建立複本，資料夾的串流與身分都跟著原物件。
+#[test]
+fn folder_streams_follow_a_direct_move() {
+    use windows::{
+        Win32::{Foundation::HANDLE, Storage::FileSystem::*},
+        core::HSTRING,
+    };
+    let id = |p: &Path| {
+        use std::os::windows::io::AsRawHandle;
+        let f = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(p)
+            .unwrap();
+        let mut i = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.unwrap();
+        (i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow)
+    };
+    let count = |p: &Path| {
+        let mut data = WIN32_FIND_STREAM_DATA::default();
+        let out = (&raw mut data).cast();
+        let mut n = 0;
+        unsafe {
+            if let Ok(h) = FindFirstStreamW(&HSTRING::from(p), FindStreamInfoStandard, out, None) {
+                n = 1;
+                while FindNextStreamW(h, out).is_ok() {
+                    n += 1
+                }
+                FindClose(h).unwrap();
+            }
+        }
+        n
+    };
+    let stream = |p: &Path, name: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(format!(":{name}"));
+        PathBuf::from(s)
+    };
+    let t = Temp::new();
+    let d = t.0.join("dest");
+    let src = t.0.join("樹");
+    fs::create_dir_all(src.join("空")).unwrap();
+    fs::write(src.join("a"), b"data").unwrap();
+    for dir in [src.clone(), src.join("空")] {
+        fs::write(stream(&dir, "附註📎"), b"folder").unwrap();
+        fs::write(stream(&dir, "zero"), b"").unwrap();
+    }
+    let before = [id(&src), id(&src.join("空")), id(&src.join("a"))];
+    let r = run(&src, &d);
+    assert!(r.failures.is_empty() && r.moved.len() == 1, "{r:?}");
+    assert!(!src.exists());
+    let to = d.join("樹");
+    assert_eq!([id(&to), id(&to.join("空")), id(&to.join("a"))], before);
+    for dir in [to.clone(), to.join("空")] {
+        assert_eq!(count(&dir), 2);
+        assert_eq!(fs::read(stream(&dir, "附註📎")).unwrap(), b"folder");
+        assert_eq!(fs::read(stream(&dir, "zero")).unwrap(), b"");
+    }
+    assert_eq!(fs::read(to.join("a")).unwrap(), b"data");
+}

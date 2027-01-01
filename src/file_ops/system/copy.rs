@@ -15,6 +15,114 @@ const CLOUD: u32 = FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
+const UNKNOWN_DATA: Error = Error::Invalid("無法確認資料夾附加資料");
+
+/// 資料夾的具名資料串流不會隨複本帶走，因此在這些時點確認來源沒有。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Check {
+    Scan,
+    /// 建立複本之前。
+    Before,
+    /// 子項目寫完之後。
+    After,
+    /// 移入資源回收筒之前。
+    Recycle,
+}
+/// 有附加資料或查不清時回傳錯誤，並在 problem 留下該資料夾的路徑。
+fn check_data(dir: &File, path: &Path, when: Check, problem: &mut Option<PathBuf>) -> Result<()> {
+    let listed = || verify::query_streams(dir);
+    #[cfg(test)]
+    let found = match ask(when, path) {
+        Answer::Real => has_data(listed(), || named_streams(dir)),
+        Answer::Fails(supported) => has_data(verify::Listed::Failed(Error::Denied), || supported),
+        Answer::Reply(bytes, supported) => has_data(verify::read_streams(&bytes), || supported),
+        Answer::Empty => Ok(false),
+    };
+    #[cfg(not(test))]
+    let found = has_data(listed(), || named_streams(dir));
+    let error = match found {
+        Ok(false) => return Ok(()),
+        Ok(true) => Error::Invalid(match when {
+            Check::Scan | Check::Before => "資料夾帶有附加資料，已略過並保留來源",
+            Check::After => "複製期間資料夾出現附加資料，複本不含這些資料",
+            Check::Recycle => "資料夾帶有附加資料，未移到資源回收筒",
+        }),
+        Err(e) => e,
+    };
+    *problem = Some(path.into());
+    Err(error)
+}
+/// 系統有回報名單時只看名單，損壞就無法確認，不得以磁碟不支援為由當成沒有。
+/// 查詢失敗而沒有名單時，只有磁碟明確表示不支援具名串流，才能視為沒有。
+fn has_data(listed: verify::Listed, supported: impl FnOnce() -> Option<bool>) -> Result<bool> {
+    use verify::{Listed, MAIN};
+    let all = match listed {
+        Listed::Streams(all) => all,
+        Listed::Failed(_) if supported() == Some(false) => return Ok(false),
+        Listed::Failed(_) | Listed::Broken(_) => return Err(UNKNOWN_DATA),
+    };
+    let valid = |name: &OsString| {
+        name.to_str()
+            .is_some_and(|n| n.starts_with(':') && n.ends_with(":$DATA"))
+    };
+    // 主內容只會有一個，重複出現則名單不可信。
+    if !all.iter().all(|(name, _)| valid(name))
+        || all.iter().filter(|(name, _)| name == MAIN).count() > 1
+    {
+        return Err(UNKNOWN_DATA);
+    }
+    // 部分非 NTFS 磁碟可能列出空的主內容，不算附加資料。
+    Ok(all.iter().any(|(name, size)| name != MAIN || *size > 0))
+}
+/// 由控制代碼所屬的磁碟判斷，查不到時回傳 None。
+fn named_streams(file: &File) -> Option<bool> {
+    use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
+    let mut flags = 0;
+    // SAFETY: 在借用檔案期間查詢控制代碼所屬的磁碟，輸出變數在呼叫期間有效。
+    unsafe {
+        GetVolumeInformationByHandleW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            None,
+            None,
+            Some(&mut flags),
+            None,
+        )
+    }
+    .ok()?;
+    Some(flags & FILE_NAMED_STREAMS != 0)
+}
+#[cfg(test)]
+pub(crate) enum Answer {
+    Real,
+    /// 列舉失敗，並指定磁碟是否支援具名串流。
+    Fails(Option<bool>),
+    /// 列舉成功並傳回指定的原始內容，由正式的解析與判定處理。
+    Reply(Vec<u8>, Option<bool>),
+    Empty,
+}
+#[cfg(test)]
+type Probe = Box<dyn FnMut(Check, &Path) -> Answer>;
+#[cfg(test)]
+thread_local! {
+    static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn ask(when: Check, path: &Path) -> Answer {
+    PROBE.with_borrow_mut(|p| p.as_mut().map_or(Answer::Real, |f| f(when, path)))
+}
+/// 每次檢查資料夾附加資料之前呼叫 on，可在此固定時點更動檔案或指定結果。
+#[cfg(test)]
+pub(crate) fn probe<T>(
+    on: impl FnMut(Check, &Path) -> Answer + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    PROBE.set(Some(Box::new(on)));
+    let result = run();
+    PROBE.set(None);
+    result
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Choice {
     Keep,
@@ -226,6 +334,8 @@ struct Work<'a> {
     report: Report,
     stop: bool,
     success: usize,
+    /// 附加資料檢查未通過的資料夾，回報失敗時取代上層路徑。
+    problem: Option<PathBuf>,
     #[cfg(test)]
     space: Option<u64>,
     #[cfg(test)]
@@ -254,7 +364,8 @@ impl Work<'_> {
         } else if e == SPACE {
             self.stop = true
         }
-        self.report.failures.push((p.into(), e));
+        let p = self.problem.take().unwrap_or_else(|| p.into());
+        self.report.failures.push((p, e));
     }
     fn scan(&mut self, path: &Path, to: &Path) -> Result<Node> {
         self.progress.name = path
@@ -269,6 +380,7 @@ impl Work<'_> {
         let f = open(&path, if folder { FILE_LIST_DIRECTORY.0 } else { 0 })?;
         let stamp = stamp(&f, folder)?;
         let children = if folder {
+            check_data(&f, &path, Check::Scan, &mut self.problem)?;
             let mut nodes = vec![];
             for entry in fs::read_dir(&path)? {
                 self.tick()?;
@@ -282,6 +394,8 @@ impl Work<'_> {
                 let p = child.path();
                 match self.scan(&p, &to.join(child.file_name())) {
                     Ok(n) => nodes.push(n),
+                    // 少了這個資料夾的複本並不完整，整個頂層項目都不複製。
+                    Err(e) if self.problem.is_some() => return Err(e),
                     Err(e) => self.fail(&p, e),
                 }
                 if self.stop {
@@ -426,6 +540,11 @@ impl Work<'_> {
                 }
             }
             let failures = self.report.failures.len();
+            let before = (
+                self.report.incomplete,
+                self.progress.count,
+                self.progress.total,
+            );
             let direct = self.moving && (self.same_volume)(volume, *dest_keys.last().unwrap());
             let node = if direct {
                 self.direct_node(&p, &target, folder, &source_file)
@@ -440,13 +559,42 @@ impl Work<'_> {
                     names.insert(leaf(&target)?.to_uppercase());
                     plans.push((node, target))
                 }
-                Err(e) => self.fail(&p, e),
+                Err(e) => {
+                    if self.problem.is_some() {
+                        // 撤回這個項目已計入的數量，只回報造成拒絕的資料夾。
+                        self.report.failures.truncate(failures);
+                        (
+                            self.report.incomplete,
+                            self.progress.count,
+                            self.progress.total,
+                        ) = before;
+                    }
+                    self.fail(&p, e)
+                }
             }
             if self.stop {
                 break;
             }
         }
         Ok(plans)
+    }
+    /// 建立頂層資料夾之前重查所有下層資料夾，盤點後才出現的附加資料也能整項拒絕。
+    fn recheck(&mut self, nodes: &[Node]) -> Result<()> {
+        for n in nodes {
+            let Some(children) = &n.children else {
+                continue;
+            };
+            self.tick()?;
+            // 無法開啟或已被替換屬於一般變動，由後續寫入回報原本的原因。
+            let mut stamp = n.stamp;
+            if let Ok(dir) = open(&n.path, FILE_LIST_DIRECTORY.0)
+                && verify_source(&dir, true, &mut stamp).is_ok()
+            {
+                check_data(&dir, &n.path, Check::Before, &mut self.problem)?;
+                self.recheck(children)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -718,6 +866,10 @@ impl Work<'_> {
             folder,
         };
         if let Some(children) = &mut n.children {
+            check_data(&f, &n.path, Check::Before, &mut self.problem)?;
+            if top {
+                self.recheck(children)?;
+            }
             let dir = create_directory(to, true)?;
             let id = created_key(&dir)?;
             if top {
@@ -743,6 +895,7 @@ impl Work<'_> {
             if self.moving {
                 n.written.set(Some(stamp(&dir, true)?));
             }
+            check_data(&f, &n.path, Check::After, &mut self.problem)?;
         } else {
             let base = self.progress.bytes;
             let id = self
@@ -835,6 +988,7 @@ fn execute(
         report: Report::default(),
         stop: false,
         success: 0,
+        problem: None,
         #[cfg(test)]
         space: None,
         #[cfg(test)]
@@ -895,6 +1049,7 @@ mod tests {
                 },
                 report: Report::default(),
                 success: 0,
+                problem: None,
                 stop: false,
                 space: if full { None } else { Some(2) },
                 full,
@@ -1108,9 +1263,12 @@ impl Tree {
         }
     }
     pub(crate) fn verify(&mut self, item: &Item) -> Result<()> {
+        self.locate(item, Some(&mut None))
+    }
+    fn locate(&mut self, item: &Item, data: Option<&mut Option<PathBuf>>) -> Result<()> {
         let path = local(&item.path)?;
         let _held = parents(path.parent().ok_or(Error::Protected)?)?;
-        self.verify_at(
+        self.inspect(
             &path,
             &open(
                 &path,
@@ -1120,9 +1278,20 @@ impl Tree {
                     0
                 },
             )?,
+            data,
         )
     }
+    /// 供即將移入資源回收筒的一端使用，另外確認各層資料夾沒有附加資料。
     pub(crate) fn verify_at(&mut self, path: &Path, file: &File) -> Result<()> {
+        self.inspect(path, file, Some(&mut None))
+    }
+    /// data 為 None 時不檢查附加資料，只用於會留在原處的一端。
+    fn inspect(
+        &mut self,
+        path: &Path,
+        file: &File,
+        mut data: Option<&mut Option<PathBuf>>,
+    ) -> Result<()> {
         let folder = self.children.is_some();
         verify_source(file, folder, &mut self.stamp)?;
         let mismatch = if self.stamp.portable {
@@ -1150,7 +1319,10 @@ impl Tree {
                         0
                     },
                 )?;
-                child.verify_at(&p, &held)?;
+                child.inspect(&p, &held, data.as_deref_mut())?;
+            }
+            if let Some(problem) = data {
+                check_data(file, path, Check::Recycle, problem)?;
             }
         }
         verify_source(file, folder, &mut self.stamp)
@@ -1183,8 +1355,8 @@ impl Work<'_> {
         let mut duplicate = n.snapshot(true)?;
         let receipt = bin.recycle_checked(&source, &mut |file| {
             self.tick()?;
-            duplicate.verify(&live)?;
-            original.verify_at(&n.path, file)
+            duplicate.locate(&live, None)?;
+            original.inspect(&n.path, file, Some(&mut self.problem))
         });
         match receipt {
             Ok(stored) => {
@@ -1207,7 +1379,13 @@ impl Work<'_> {
                 bin.notify();
                 Err(Error::UnverifiedMove)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                if e == Error::Changed {
+                    // 來源在核對失敗後又被替換，原因已不屬於先前指出的資料夾。
+                    self.problem = None
+                }
+                Err(e)
+            }
         }
     }
 }

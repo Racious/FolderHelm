@@ -1462,3 +1462,426 @@ fn post_rename_replay() {
         assert_eq!(fs::read(a.path).unwrap(), b"original")
     }
 }
+
+/// 資料夾具名串流的防護。兩端位於同一個真實 NTFS，以 `simulated_cross` 模擬跨磁碟，
+/// 回收只進入測試自建的 mock 資料夾。
+mod folder_data {
+    use super::*;
+    use crate::file_ops::copy::{Answer, Check, Report, probe};
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, atomic::AtomicBool},
+    };
+
+    const EARLY: &str = "資料夾帶有附加資料，已略過並保留來源";
+    const DURING: &str = "複製期間資料夾出現附加資料，複本不含這些資料";
+    const KEPT: &str = "資料夾帶有附加資料，未移到資源回收筒";
+    const UNKNOWN: &str = "無法確認資料夾附加資料";
+
+    fn ads(path: &Path, name: &str) -> PathBuf {
+        let mut s = path.as_os_str().to_owned();
+        s.push(format!(":{name}"));
+        s.into()
+    }
+    /// 不使用正式程式的列舉，由系統的另一組 API 取得名單後逐一讀出內容。
+    fn streams(path: &Path) -> BTreeMap<String, Vec<u8>> {
+        use windows::{
+            Win32::{Foundation::ERROR_HANDLE_EOF, Storage::FileSystem::*},
+            core::HSTRING,
+        };
+        let mut data = WIN32_FIND_STREAM_DATA::default();
+        let out = (&raw mut data).cast();
+        let mut all = BTreeMap::new();
+        // SAFETY: 名稱與輸出結構在列舉期間有效，搜尋控制代碼只關閉一次。
+        unsafe {
+            let search =
+                match FindFirstStreamW(&HSTRING::from(path), FindStreamInfoStandard, out, None) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        assert_eq!(e.code(), ERROR_HANDLE_EOF.to_hresult());
+                        return all;
+                    }
+                };
+            loop {
+                let end = data.cStreamName.iter().position(|&u| u == 0).unwrap();
+                let name = String::from_utf16(&data.cStreamName[..end]).unwrap();
+                let mut full = path.as_os_str().to_owned();
+                full.push(&name);
+                all.insert(name, fs::read(full).unwrap());
+                if let Err(e) = FindNextStreamW(search, out) {
+                    assert_eq!(e.code(), ERROR_HANDLE_EOF.to_hresult());
+                    break;
+                }
+            }
+            FindClose(search).unwrap();
+        }
+        all
+    }
+    type Tree = BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>;
+    fn tree(root: &Path) -> Tree {
+        fn walk(root: &Path, path: &Path, all: &mut Tree) {
+            all.insert(path.strip_prefix(root).unwrap().to_owned(), streams(path));
+            if path.is_dir() {
+                for e in fs::read_dir(path).unwrap() {
+                    walk(root, &e.unwrap().path(), all)
+                }
+            }
+        }
+        let mut all = Tree::new();
+        walk(root, root, &mut all);
+        all
+    }
+
+    struct Case {
+        t: Temp,
+        dest: PathBuf,
+        bin: Bin<Fake>,
+        stages: Arc<Mutex<Vec<String>>>,
+        deny_rename: Arc<AtomicBool>,
+    }
+    impl Case {
+        fn new() -> Self {
+            let t = Temp::new();
+            let dest = t.0.join("dest");
+            fs::create_dir(&dest).unwrap();
+            let mut bin = t.bin();
+            let stages = Arc::new(Mutex::new(vec![]));
+            let deny_rename = Arc::new(AtomicBool::new(false));
+            let (log, deny) = (stages.clone(), deny_rename.clone());
+            bin.0.hook = Box::new(move |s| {
+                log.lock().unwrap().push(s.to_owned());
+                if s == "rename" && deny.load(Ordering::Relaxed) {
+                    return Err(Error::Denied);
+                }
+                Ok(())
+            });
+            Self {
+                t,
+                dest,
+                bin,
+                stages,
+                deny_rename,
+            }
+        }
+        fn plain(&self, name: &str) -> PathBuf {
+            let root = self.t.0.join(name);
+            fs::create_dir_all(root.join("sub").join("empty")).unwrap();
+            fs::write(root.join("a"), b"one").unwrap();
+            fs::write(root.join("sub").join("b"), b"two").unwrap();
+            fs::write(ads(&root.join("sub").join("b"), "Zone.Identifier"), b"z").unwrap();
+            root
+        }
+        fn run(&self, paths: &[&Path]) -> Report {
+            self.run_with(paths, |_| true)
+        }
+        fn run_with(&self, paths: &[&Path], go: impl FnMut(&Progress) -> bool) -> Report {
+            let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+            simulated_cross(paths, &self.dest, &mut Watch(go), &self.bin)
+        }
+        /// (即將核對的次數, 實際移入回收筒的次數)
+        fn recycled(&self) -> (usize, usize) {
+            let stages = self.stages.lock().unwrap();
+            let count = |name| stages.iter().filter(|s| *s == name).count();
+            (count("rename"), count("verify"))
+        }
+    }
+    fn full(path: &Path) -> PathBuf {
+        exact(path).unwrap()
+    }
+
+    #[test]
+    fn early_data_is_never_moved() {
+        for place in ["", "sub", r"sub\empty"] {
+            for (name, data) in [("note", b"text" as &[u8]), ("零長", b"")] {
+                let c = Case::new();
+                let (bad, good) = (c.plain("bad"), c.plain("good"));
+                let file = c.t.file("file");
+                fs::write(
+                    ads(&bad.join(place).components().collect::<PathBuf>(), name),
+                    data,
+                )
+                .unwrap();
+                let (kept, moved) = (tree(&bad), tree(&good));
+                let mut r = c.run(&[&bad, &good, &file.path]);
+                println!("{place:?} {name}: {:?} {:?}", r.failures, c.recycled());
+                assert_eq!(tree(&bad), kept, "受阻的來源與串流原樣");
+                assert!(!c.dest.join("bad").exists() && !good.exists());
+                assert_eq!(r.failures.len(), 1, "{r:?}");
+                assert_eq!(r.failures[0].1.to_string(), EARLY);
+                assert!(r.failures[0].0.ends_with(Path::new("bad").join(place)));
+                assert_eq!((r.created.len(), r.moved.len(), r.across.len()), (2, 2, 2));
+                assert_eq!((r.incomplete, c.recycled()), (1, (2, 2)));
+                assert_eq!(tree(&c.dest.join("good")), moved);
+                let mut h = History::default();
+                h.moved(&mut r);
+                let undo = h.replay_moves(Some(&c.bin), false);
+                assert!(
+                    undo.failures.is_empty() && undo.completed == 2,
+                    "{:?}",
+                    undo.failures
+                );
+                assert_eq!((tree(&good), tree(&bad)), (moved.clone(), kept.clone()));
+                assert_eq!(fs::read_dir(&c.dest).unwrap().count(), 0);
+                let redo = h.replay_moves(Some(&c.bin), true);
+                assert!(redo.failures.is_empty() && redo.completed == 2);
+                assert_eq!((tree(&c.dest.join("good")), tree(&bad)), (moved, kept));
+                assert_eq!(fs::read(c.dest.join("file")).unwrap(), b"original");
+            }
+        }
+    }
+
+    /// 在每個檢查點、頂層與空的子資料夾，各自新增真實串流或注入列舉失敗。
+    #[test]
+    fn late_data_is_never_recycled() {
+        for when in [Check::Scan, Check::Before, Check::After, Check::Recycle] {
+            for place in ["", r"sub\empty"] {
+                for fails in [false, true] {
+                    let c = Case::new();
+                    let bad = c.plain("bad");
+                    let target = full(&bad.join(place).components().collect::<PathBuf>());
+                    let mut expected = tree(&bad);
+                    if !fails {
+                        expected
+                            .get_mut(Path::new(place))
+                            .unwrap()
+                            .insert(":late:$DATA".into(), b"late".to_vec());
+                    }
+                    let at = target.clone();
+                    let mut once = false;
+                    let mut r = probe(
+                        move |now, path| {
+                            if now != when || path != at {
+                                return Answer::Real;
+                            }
+                            if fails {
+                                return Answer::Fails(Some(true));
+                            }
+                            if !once {
+                                once = true;
+                                fs::write(ads(path, "late"), b"late").unwrap();
+                            }
+                            Answer::Real
+                        },
+                        || c.run(&[&bad]),
+                    );
+                    let what = format!("{when:?} {place:?} fails={fails}");
+                    let wrote = matches!(when, Check::After | Check::Recycle);
+                    println!(
+                        "{what}: {:?} created={} {:?}",
+                        r.failures,
+                        r.created.len(),
+                        c.recycled()
+                    );
+                    assert_eq!(tree(&bad), expected, "{what} 來源完整");
+                    assert_eq!(r.failures.len(), 1, "{what} {r:?}");
+                    assert_eq!(r.failures[0].0, target, "{what}");
+                    let reason = match when {
+                        _ if fails => UNKNOWN,
+                        Check::Scan | Check::Before => EARLY,
+                        Check::After => DURING,
+                        Check::Recycle => KEPT,
+                    };
+                    assert_eq!(r.failures[0].1.to_string(), reason, "{what}");
+                    assert!(r.moved.is_empty() && r.across.is_empty() && r.uncertain.is_empty());
+                    assert!(r.incomplete > 0 && !r.cancelled);
+                    // 進入核對回呼與實際回收分開計算。
+                    assert_eq!(
+                        c.recycled(),
+                        (usize::from(when == Check::Recycle), 0),
+                        "{what}"
+                    );
+                    empty(&c.bin);
+                    assert_eq!(r.created.len(), usize::from(wrote), "{what}");
+                    assert_eq!(fs::read_dir(&c.dest).unwrap().count(), usize::from(wrote));
+                    let mut h = History::default();
+                    h.moved(&mut r);
+                    assert_eq!(h.move_count(false), wrote.then_some(1));
+                    if !wrote {
+                        continue;
+                    }
+                    // 留下的複本只含原本可複製的內容，復原只收回複本，不碰來源。
+                    let mut copied = expected.clone();
+                    copied.get_mut(Path::new(place)).unwrap().clear();
+                    assert_eq!(tree(&c.dest.join("bad")), copied, "{what}");
+                    let undo = h.replay_moves(Some(&c.bin), false);
+                    assert!(undo.failures.is_empty() && undo.moved.len() == 1);
+                    assert!(!c.dest.join("bad").exists());
+                    assert_eq!(tree(&bad), expected);
+                    let redo = h.replay_moves(Some(&c.bin), true);
+                    assert!(redo.failures.is_empty() && redo.arrived.len() == 1);
+                    assert_eq!(tree(&c.dest.join("bad")), copied);
+                    assert_eq!(tree(&bad), expected);
+                }
+            }
+        }
+    }
+
+    /// 系統成功回傳但名單損壞時，磁碟自稱不支援也不得放行。原始回覆經過正式的解析與判定，
+    /// 與「沒有名單」的差別見 `unsupported_volumes_and_other_errors_are_unchanged`。
+    #[test]
+    fn broken_answers_are_never_trusted() {
+        // 每筆為下一筆位移、名稱長度與名稱。
+        let reply = |records: [(u32, u32, &str); 2]| {
+            let mut all = vec![0u8; 4096];
+            for (at, (next, len, name)) in [0, 40].into_iter().zip(records) {
+                all[at..at + 4].copy_from_slice(&next.to_le_bytes());
+                all[at + 4..at + 8].copy_from_slice(&len.to_le_bytes());
+                for (i, unit) in name.encode_utf16().enumerate() {
+                    all[at + 24 + i * 2..][..2].copy_from_slice(&unit.to_le_bytes());
+                }
+            }
+            all
+        };
+        let (named, main) = (":a:$DATA", "::$DATA");
+        for (what, bytes) in [
+            ("具名後接損壞", reply([(40, 16, named), (0, 15, main)])),
+            ("損壞後接具名", reply([(40, 15, main), (0, 16, named)])),
+            ("重複主串流", reply([(40, 14, main), (0, 14, main)])),
+        ] {
+            for when in [Check::Scan, Check::Before, Check::After, Check::Recycle] {
+                for supported in [Some(true), None, Some(false)] {
+                    let c = Case::new();
+                    let src = c.plain("tree");
+                    let before = tree(&src);
+                    let target = full(&src.join("sub"));
+                    let (at, bytes) = (target.clone(), bytes.clone());
+                    let r = probe(
+                        move |now, path| {
+                            if now == when && path == at {
+                                Answer::Reply(bytes.clone(), supported)
+                            } else {
+                                Answer::Real
+                            }
+                        },
+                        || c.run(&[&src]),
+                    );
+                    let what = format!("{what} {when:?} {supported:?}");
+                    println!(
+                        "{what}: {:?} created={} {:?}",
+                        r.failures,
+                        r.created.len(),
+                        c.recycled()
+                    );
+                    assert_eq!(tree(&src), before, "{what}");
+                    assert_eq!(r.failures, [(target, Error::Invalid(UNKNOWN))], "{what}");
+                    assert!(r.moved.is_empty() && r.across.is_empty() && r.incomplete > 0);
+                    assert_eq!(c.recycled().1, 0, "{what}");
+                    empty(&c.bin);
+                    let wrote = usize::from(matches!(when, Check::After | Check::Recycle));
+                    assert_eq!(r.created.len(), wrote, "{what}");
+                    assert_eq!(fs::read_dir(&c.dest).unwrap().count(), wrote, "{what}");
+                }
+            }
+        }
+    }
+
+    /// 復原與重做同樣會回收一端。該端帶有另一端沒有的附加資料時兩端都要留下。
+    #[test]
+    fn replay_keeps_the_only_copy() {
+        for redo in [false, true] {
+            for fails in [false, true] {
+                let c = Case::new();
+                let src = c.plain("tree");
+                let clean = tree(&src);
+                let to = c.dest.join("tree");
+                let mut h = History::default();
+                h.moved(&mut c.run(&[&src]));
+                assert!(!src.exists() && to.exists());
+                if redo {
+                    assert_eq!(h.replay_moves(Some(&c.bin), false).completed, 1);
+                }
+                let live = if redo { &src } else { &to };
+                if !fails {
+                    fs::write(ads(&live.join("sub"), "mine"), b"only").unwrap();
+                }
+                let before = (tree(live), c.recycled().1);
+                let b = probe(
+                    move |when, _| {
+                        if fails && when == Check::Recycle {
+                            Answer::Fails(None)
+                        } else {
+                            Answer::Real
+                        }
+                    },
+                    || h.replay_moves(Some(&c.bin), redo),
+                );
+                println!(
+                    "redo={redo} fails={fails}: {:?} retained={}",
+                    b.failures, b.retained
+                );
+                assert_eq!((b.completed, b.moved.len(), b.failures.len()), (0, 0, 1));
+                let reason = if fails { UNKNOWN } else { KEPT };
+                assert_eq!(b.failures[0].reason.to_string(), reason);
+                assert_eq!((tree(live), c.recycled().1), before, "未回收且內容原樣");
+                assert_eq!(b.retained, !redo);
+                // 重做在還原複本之前就會拒絕；復原則已先把原件放回，兩端並存。
+                assert_eq!(to.exists(), !redo);
+                assert_eq!(tree(&src).len(), clean.len());
+                if !redo {
+                    assert_eq!(tree(&src), clean);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_volumes_and_other_errors_are_unchanged() {
+        // 查詢失敗時，只有磁碟明確表示不支援才放行。
+        for supported in [Some(false), Some(true), None] {
+            let c = Case::new();
+            let src = c.plain("tree");
+            let r = probe(move |_, _| Answer::Fails(supported), || c.run(&[&src]));
+            let ok = supported == Some(false);
+            assert_eq!(r.moved.len(), usize::from(ok), "{supported:?} {r:?}");
+            assert_eq!(src.exists(), !ok);
+            assert_eq!(c.dest.join("tree").exists(), ok);
+            if !ok {
+                assert_eq!(r.failures[0].1.to_string(), UNKNOWN);
+                assert_eq!(c.recycled(), (0, 0));
+            }
+        }
+        // 沒有附加資料的資料夾，其他失敗維持原本的原因。
+        let mut c = Case::new();
+        let src = c.plain("tree");
+        c.deny_rename.store(true, Ordering::Relaxed);
+        let r = c.run(&[&src]);
+        assert_eq!(r.failures, [(full(&src), Error::Denied)]);
+        assert!(src.exists() && r.moved.is_empty() && r.created.len() == 1);
+        c.bin.0.limit = Err(NO_BIN);
+        let r = c.run(&[&src]);
+        assert_eq!(r.failures, [(full(&src), NO_BIN)]);
+        // 沒有回收筒時附加資料仍不得被默默略過。
+        fs::write(ads(&src, "note"), b"x").unwrap();
+        let count = fs::read_dir(&c.dest).unwrap().count();
+        let r = c.run(&[&src]);
+        assert_eq!(r.failures[0].1.to_string(), EARLY);
+        assert_eq!(fs::read_dir(&c.dest).unwrap().count(), count);
+        // 取消不算附加資料失敗，也不留下項目。
+        let c = Case::new();
+        let src = c.plain("tree");
+        let r = c.run_with(&[&src], |p| p.scanning);
+        assert!(r.cancelled && r.failures.is_empty() && r.created.is_empty());
+        assert!(src.exists() && fs::read_dir(&c.dest).unwrap().count() == 0);
+    }
+
+    /// 留在目的的複本多出附加資料不會遺失，不影響移動完成。
+    #[test]
+    fn data_added_to_the_copy_does_not_block() {
+        let c = Case::new();
+        let src = c.plain("tree");
+        let to = c.dest.join("tree");
+        let (from, marked) = (full(&src), to.clone());
+        let r = probe(
+            move |when, path| {
+                if when == Check::After && path == from {
+                    fs::write(ads(&marked, "sync"), b"tag").unwrap();
+                }
+                Answer::Real
+            },
+            || c.run(&[&src]),
+        );
+        assert_eq!((r.moved.len(), r.failures.len()), (1, 0), "{r:?}");
+        assert!(!src.exists());
+        assert_eq!(fs::read(ads(&to, "sync")).unwrap(), b"tag");
+    }
+}

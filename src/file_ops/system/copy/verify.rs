@@ -30,7 +30,7 @@ const REMOTE: Error = Error::Invalid("略過僅存於雲端的項目");
 const READONLY: Error = Error::Invalid("無法還原複本的唯讀屬性");
 
 /// 檔案主內容在串流名單中的名稱。
-const MAIN: &str = "::$DATA";
+pub(super) const MAIN: &str = "::$DATA";
 const ALIGN: usize = 4096;
 const CHUNK: usize = 1 << 20;
 
@@ -59,7 +59,7 @@ pub(in crate::file_ops) type Tick<'a> = dyn FnMut(&Status) -> bool + 'a;
 /// 失敗時附上無法確認的項目。
 type Located<T> = std::result::Result<T, (PathBuf, Error)>;
 /// 串流名稱與大小，主內容在前，其餘依名稱排序。
-type Streams = Vec<(OsString, u64)>;
+pub(super) type Streams = Vec<(OsString, u64)>;
 
 /// 已完整複製的頂層項目，只能由 [`Copied::accept`] 取得。
 pub(super) struct Copied {
@@ -726,8 +726,23 @@ fn file_streams(file: &File) -> Result<Streams> {
         Err(Error::Unconfirmed)
     }
 }
-/// 資料夾沒有主內容，因此沒有具名串流時為空。
+/// 系統對串流查詢的答覆。沒有名單與名單損壞必須分開，後者代表系統確實回報了內容。
+#[derive(Debug, PartialEq)]
+pub(super) enum Listed {
+    /// 資料夾沒有主內容，因此沒有具名串流時為空。
+    Streams(Streams),
+    /// 有名單，但無法完整取得或解析。
+    Broken(Error),
+    /// 查詢失敗，沒有任何名單。
+    Failed(Error),
+}
 fn list_streams(file: &File) -> Result<Streams> {
+    match query_streams(file) {
+        Listed::Streams(streams) => Ok(streams),
+        Listed::Broken(e) | Listed::Failed(e) => Err(e),
+    }
+}
+pub(super) fn query_streams(file: &File) -> Listed {
     use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA};
     let mut words = 512;
     let buffer = loop {
@@ -743,9 +758,11 @@ fn list_streams(file: &File) -> Result<Streams> {
         };
         match result {
             Ok(()) => break buffer,
-            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(vec![]),
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => {
+                return Listed::Streams(vec![]);
+            }
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && words < 1 << 20 => words *= 4,
-            Err(e) => return Err(win(e)),
+            Err(e) => return unanswered(e),
         }
     };
     // SAFETY: 唯讀檢視同一塊已初始化的記憶體。
@@ -755,11 +772,27 @@ fn list_streams(file: &File) -> Result<Streams> {
             buffer.len() * size_of::<u64>(),
         )
     };
-    let mut streams = parse_streams(bytes).ok_or(Error::Unconfirmed)?;
-    streams.sort_by(|a, b| (a.0 != MAIN, &a.0).cmp(&(b.0 != MAIN, &b.0)));
-    Ok(streams)
+    read_streams(bytes)
 }
-/// 依系統回報的位移逐筆讀取，超出緩衝區即視為無法確認。
+/// 名單超過可接受的大小時，系統仍確定有內容，不能當成沒有名單。
+fn unanswered(e: windows::core::Error) -> Listed {
+    use windows::Win32::Foundation::ERROR_MORE_DATA;
+    if e.code() == ERROR_MORE_DATA.to_hresult() {
+        Listed::Broken(win(e))
+    } else {
+        Listed::Failed(win(e))
+    }
+}
+/// 系統成功回傳之後的解析。
+pub(super) fn read_streams(bytes: &[u8]) -> Listed {
+    let Some(mut streams) = parse_streams(bytes) else {
+        return Listed::Broken(Error::Unconfirmed);
+    };
+    streams.sort_by(|a, b| (a.0 != MAIN, &a.0).cmp(&(b.0 != MAIN, &b.0)));
+    Listed::Streams(streams)
+}
+/// 依系統回報的位移逐筆讀取。超出緩衝區、名稱長度不合理、記錄重疊或未對齊時，
+/// 整份名單都不可信，視為無法確認。
 fn parse_streams(bytes: &[u8]) -> Option<Streams> {
     let u32_at = |i: usize| Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
     let mut streams = vec![];
@@ -770,8 +803,13 @@ fn parse_streams(bytes: &[u8]) -> Option<Streams> {
         let i = at + offset_of!(FILE_STREAM_INFO, StreamSize);
         let size = i64::from_le_bytes(bytes.get(i..i + 8)?.try_into().ok()?);
         let start = at + offset_of!(FILE_STREAM_INFO, StreamName);
+        let end = start.checked_add(length)?;
+        // 名稱是 UTF-16，長度必為非零偶數。
+        if length == 0 || !length.is_multiple_of(size_of::<u16>()) {
+            return None;
+        }
         let name: Vec<u16> = bytes
-            .get(start..start.checked_add(length)?)?
+            .get(start..end)?
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
@@ -779,7 +817,11 @@ fn parse_streams(bytes: &[u8]) -> Option<Streams> {
         if next == 0 {
             return Some(streams);
         }
+        // 每筆記錄以 8 位元組對齊，且不得早於這一筆的名稱結尾。
         at = at.checked_add(next)?;
+        if at < end || !next.is_multiple_of(align_of::<FILE_STREAM_INFO>()) {
+            return None;
+        }
     }
 }
 

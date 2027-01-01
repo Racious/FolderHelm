@@ -602,3 +602,193 @@ fn a_replaced_partial_is_never_accepted_or_deleted() {
     println!("replaced={replaced} refused={refused}");
     assert!(replaced + refused > 0);
 }
+
+/// 資料夾沒有主內容，沒有具名串流時系統直接回報列舉結束。
+fn folder_streams(dir: &Path) -> Vec<(String, i64, Vec<u8>)> {
+    use windows::{
+        Win32::{
+            Foundation::ERROR_HANDLE_EOF,
+            Storage::FileSystem::{
+                FindClose, FindFirstStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA,
+            },
+        },
+        core::HSTRING,
+    };
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    // SAFETY: 名稱與輸出結構在呼叫期間有效，搜尋控制代碼只關閉一次。
+    match unsafe {
+        FindFirstStreamW(
+            &HSTRING::from(dir),
+            FindStreamInfoStandard,
+            (&raw mut data).cast(),
+            None,
+        )
+    } {
+        Err(e) => {
+            assert_eq!(e.code(), ERROR_HANDLE_EOF.to_hresult());
+            vec![]
+        }
+        Ok(search) => {
+            unsafe { FindClose(search) }.unwrap();
+            streams(dir)
+        }
+    }
+}
+/// 整棵樹的相對路徑、主內容與全部串流，含頂層資料夾本身。
+type Tree = std::collections::BTreeMap<PathBuf, (bool, Vec<(String, i64, Vec<u8>)>)>;
+fn tree(root: &Path) -> Tree {
+    fn walk(root: &Path, path: &Path, all: &mut Tree) {
+        let rel = path.strip_prefix(root).unwrap().to_owned();
+        if path.is_dir() {
+            all.insert(rel, (true, folder_streams(path)));
+            for e in fs::read_dir(path).unwrap() {
+                walk(root, &e.unwrap().path(), all)
+            }
+        } else {
+            all.insert(rel, (false, streams(path)));
+        }
+    }
+    let mut all = Tree::new();
+    walk(root, root, &mut all);
+    all
+}
+/// 含檔案串流、空資料夾與多層資料夾，所有資料夾都沒有串流。
+fn plain_tree(root: &Path) {
+    fs::create_dir_all(root.join("子/深層")).unwrap();
+    fs::create_dir(root.join("空")).unwrap();
+    fs::write(root.join("a.txt"), b"first").unwrap();
+    write_streams(&root.join("子/深層/下載.txt"), b"deep", &many()[..3]);
+}
+const FOLDER_DATA: &str = "資料夾帶有附加資料，已略過並保留來源";
+fn full(path: &Path) -> PathBuf {
+    let mut p = std::ffi::OsString::from(r"\\?\");
+    p.push(path);
+    p.into()
+}
+
+#[test]
+fn folder_streams_are_refused_before_writing() {
+    let data: [(&str, &[u8]); 3] = [("note", b"folder"), ("空的", b""), ("中文📎", &[0, 255, 7])];
+    for (i, sub) in ["", "子", "子/深層", "空"].into_iter().enumerate() {
+        for (name, bytes) in data {
+            let (t, file, d) = fixture();
+            let (bad, good) = (t.0.join("帶附加資料"), t.0.join("正常"));
+            plain_tree(&bad);
+            plain_tree(&good);
+            let marked: PathBuf = sub
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .fold(bad.clone(), |p, s| p.join(s));
+            fs::write(stream(&marked, name), bytes).unwrap();
+            assert_eq!(
+                folder_streams(&marked),
+                [(format!(":{name}:$DATA"), bytes.len() as i64, bytes.to_vec())],
+                "資料夾確實帶有串流"
+            );
+            let before = (tree(&bad), tree(&good));
+            let r = run(vec![bad.clone(), good.clone(), file.clone()], &d, |_| true);
+            println!("{sub:?} {name}: 目的={:?} {r:?}", names(&d));
+            assert_eq!((tree(&bad), tree(&good)), before, "來源不變 {i}");
+            assert!(!d.join("帶附加資料").exists(), "{sub:?} {name}");
+            assert_eq!(r.failures.len(), 1, "{r:?}");
+            assert_eq!(r.failures[0].0, full(&marked));
+            assert_eq!(r.failures[0].1.to_string(), FOLDER_DATA);
+            assert_eq!((r.created.len(), r.incomplete), (2, 1), "{r:?}");
+            assert!(!r.cancelled && !r.possible_partial);
+            assert_eq!(tree(&d.join("正常")), before.1, "其他項目完整複製");
+            assert_eq!(names(&d).len(), 2);
+        }
+    }
+}
+
+/// 盤點之後才出現的串流。建立複本前發現時整項拒絕，複製途中發現時不得回報完整成功。
+#[test]
+fn late_folder_streams_are_reported() {
+    for (moment, sub) in [(0, ""), (0, "空"), (1, ""), (1, "空")] {
+        let (t, file, d) = fixture();
+        let bad = t.0.join("樹");
+        plain_tree(&bad);
+        let marked = if sub.is_empty() {
+            bad.clone()
+        } else {
+            bad.join(sub)
+        };
+        let mut once = false;
+        let r = run(vec![bad.clone(), file.clone()], &d, |p| {
+            // 第二種時點以頂層資料夾已建立為準，此時還沒有處理任何子項目。
+            if !p.scanning && p.done == moment && !once {
+                once = true;
+                fs::write(stream(&marked, "late"), b"new").unwrap();
+            }
+            true
+        });
+        println!("{moment} {sub:?}: 目的={:?} {r:?}", names(&d));
+        assert!(once);
+        assert_eq!(
+            folder_streams(&marked),
+            [(":late:$DATA".into(), 3, b"new".to_vec())]
+        );
+        assert_eq!(fs::read(bad.join("a.txt")).unwrap(), b"first");
+        assert_eq!(r.failures.len(), 1, "{r:?}");
+        assert_eq!(r.failures[0].0, full(&marked));
+        assert!(r.incomplete > 0);
+        assert_eq!(d.join("樹").exists(), moment == 1);
+        assert_eq!(r.created.len(), 1 + moment, "{r:?}");
+        assert_eq!(fs::read(d.join("a.b.txt")).unwrap(), b"source");
+        let expected = if moment == 1 && sub.is_empty() {
+            "複製期間資料夾出現附加資料，複本不含這些資料"
+        } else {
+            FOLDER_DATA
+        };
+        assert_eq!(r.failures[0].1.to_string(), expected);
+        // 尚未開始寫入的子資料夾不建立，其餘內容照常完成。
+        if moment == 1 {
+            assert_eq!(d.join("樹/空").exists(), sub.is_empty());
+            assert_eq!(fs::read(d.join("樹/a.txt")).unwrap(), b"first");
+        }
+    }
+}
+#[test]
+fn refused_folder_leaves_names_and_cancel_alone() {
+    let (t, file, d) = fixture();
+    let (bad, good) = (t.0.join("一/樹"), t.0.join("二/樹"));
+    plain_tree(&bad);
+    plain_tree(&good);
+    fs::write(stream(&bad.join("空"), "note"), b"x").unwrap();
+    // 同一棵樹內的一般失敗不得蓋過真正的拒絕原因。
+    assert!(
+        Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J", r"一\樹\0", r"二\樹"])
+            .current_dir(&t.0)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let r = run(vec![bad.clone(), good.clone()], &d, |_| true);
+    assert_eq!(r.failures.len(), 1, "{r:?}");
+    assert_eq!(r.failures[0].1.to_string(), FOLDER_DATA);
+    assert_eq!((r.created.len(), r.incomplete), (1, 1));
+    assert_eq!(r.created[0].path, d.join("樹"), "被拒絕的項目不佔用名稱");
+    assert_eq!(tree(&d.join("樹")), tree(&good));
+    // 目的已有同名項目時照舊詢問，被拒絕的項目不影響既有內容。
+    let before = tree(&d);
+    let r = run(vec![bad.clone()], &d, |_| true);
+    assert_eq!((r.created.len(), r.failures.len()), (0, 1), "{r:?}");
+    let r = copy(
+        vec![bad.clone()],
+        &d,
+        &mut Watch(|_: &Progress| true, Choice::Skip),
+    );
+    assert_eq!(r.failures[0].1.to_string(), "同名，已略過");
+    let r = copy(
+        vec![file, bad],
+        &d,
+        &mut Watch(|p: &Progress| p.count == 0, Choice::Keep),
+    );
+    assert!(
+        r.cancelled && r.created.is_empty() && r.failures.is_empty(),
+        "{r:?}"
+    );
+    assert_eq!(tree(&d), before);
+}
