@@ -158,35 +158,107 @@ pub(super) fn details(items: &[Prepared]) -> [String; 3] {
     ]
 }
 
+/// 只說批次結果能證明的事。回收不明的項目最先列出，其餘失敗才受筆數上限限制。
+fn describe_move(b: &Batch) -> String {
+    use crate::file_ops::Error;
+    let verb = if b.redo { "重做" } else { "復原" };
+    let mut text = String::new();
+    if b.completed > 0 {
+        text.push_str(&format!("已{verb}移動 {} 項。", b.completed))
+    }
+    let unverified = b.arrived.iter().filter(|i| i.unverified()).count();
+    if unverified > 0 {
+        text.push_str(&format!(
+            "其中 {unverified} 項已移動，但無法確認，未加入復原。"
+        ))
+    }
+    // 回收不明會停止該批，因此最多一項。
+    let unknown = b
+        .failures
+        .iter()
+        .find(|f| f.reason == Error::UnverifiedMove);
+    let others: Vec<_> = b
+        .failures
+        .iter()
+        .filter(|f| f.reason != Error::UnverifiedMove)
+        .collect();
+    // 每個完成的項目最多還原或移回一項。多出來的，就是先還原、後續卻沒有完成。
+    let restored = b.arrived.len() > b.completed;
+    if let Some(f) = unknown {
+        // 只有這一項失敗時，才能確定先還原的就是它。
+        text.push_str(&format!(
+            "『{}』{}無法確認{}是否已移到資源回收筒。",
+            failure_name(&f.path),
+            match (restored && others.is_empty(), b.redo) {
+                (false, _) => "",
+                (true, false) => "的原檔已還原，但",
+                (true, true) => "的複本已還原到目的位置，但",
+            },
+            match (restored && others.is_empty(), b.redo) {
+                (false, _) => "",
+                (true, false) => "複本",
+                (true, true) => "原檔",
+            }
+        ))
+    }
+    // 這些原因代表某一端不是原項目，或無從確認。
+    let doubtful = others.iter().any(|f| {
+        matches!(
+            f.reason,
+            Error::Changed | Error::Unconfirmed | Error::Missing
+        )
+    });
+    let partly = !others.is_empty() && (b.retained || restored);
+    if partly {
+        text.push_str(match (others.len(), b.completed, unknown) {
+            (1, 0, None) => "",
+            (1, _, None) => "另有 1 項的",
+            _ => "至少 1 項的",
+        });
+        text.push_str(if b.redo {
+            "複本已還原到目的位置"
+        } else {
+            "原檔已還原"
+        });
+        // retained 只表示原路徑仍有東西，且沒有移入資源回收筒，不能證明它是原複本。
+        text.push_str(match (b.redo, others.len()) {
+            // 多出的還原項目可能是回收不明的那一項，不能再往下推論。
+            _ if unknown.is_some() && !b.retained => "。",
+            (_, 1) if doubtful => "，但無法確認來源與目的位置目前的項目。",
+            (true, _) => "，原檔未移到資源回收筒。",
+            (false, 1) if b.retained => "，複本未能移到資源回收筒，目的位置仍有同名項目。",
+            (false, _) => "，但未能回收複本。",
+        })
+    }
+    if !others.is_empty() {
+        text.push_str(&format!(
+            "{}{} 項未完成{verb}。",
+            if unknown.is_some() { "另有 " } else { "" },
+            others.len()
+        ));
+        for f in others.iter().take(3) {
+            text.push_str(&format!("『{}』，{}。", failure_name(&f.path), f.reason))
+        }
+        if others.len() > 3 {
+            text.push_str(&format!("另有 {} 項未列出。", others.len() - 3))
+        }
+    }
+    let lost = b.failures.iter().filter(|f| f.discarded).count();
+    if lost > 0 {
+        text.push_str(&format!("{lost} 項已失效，不能再復原或重做。"))
+    }
+    if b.skipped > 0 {
+        text.push_str(&format!("其餘 {} 項未處理。", b.skipped))
+    }
+    if unknown.is_some() || doubtful || !others.is_empty() && !partly {
+        text.push_str("請檢查來源與目的位置。")
+    }
+    text
+}
+
 pub(super) fn describe(b: &Batch, undo: bool) -> String {
     if b.moving {
-        let verb = if b.redo { "重做" } else { "復原" };
-        let mut text = format!("已{verb}移動 {} 項。", b.completed);
-        let unverified = b.arrived.iter().filter(|i| i.unverified()).count();
-        if unverified > 0 {
-            text.push_str(&format!("{unverified} 項已移動，但無法確認，未加入復原。"))
-        }
-        if b.retained {
-            text.push_str("原檔已還原，複本仍留在目的位置。")
-        }
-        if let Some(f) = b.failures.first() {
-            text.push_str(&format!(
-                "{} 項未完成。『{}』，{}。",
-                b.failures.len() + b.skipped,
-                failure_name(&f.path),
-                f.reason
-            ));
-            if b.failures.iter().any(|f| f.discarded) {
-                text.push_str("失效項目不能再復原或重做。")
-            }
-            if !b.retained && b.uncertain.is_none() {
-                text.push_str("未回收的項目留在原處，已還原的項目也會保留。")
-            }
-        }
-        if b.uncertain.is_some() {
-            text.push_str(&format!("無法確認回收紀錄，剩餘 {} 項未處理。", b.skipped))
-        }
-        return text;
+        return describe_move(b);
     }
     let mut msg = Vec::new();
     if !b.moved.is_empty() {
@@ -311,11 +383,135 @@ fn move_notice_counts() {
     let msg = describe(&b, true);
     for s in [
         "已復原移動 3 項",
-        "原檔已還原，複本仍留在目的位置",
+        "原檔已還原，複本未能移到資源回收筒",
         "1 項未完成",
         "copy",
         "使用中",
     ] {
         assert!(msg.contains(s), "{msg}")
+    }
+}
+
+#[test]
+fn move_notice_claims_only_what_is_known() {
+    use crate::file_ops::{Error, Item, Key};
+    let item = |path: &str| Item {
+        path: path.into(),
+        folder: false,
+        key: Key(1, 1, 1),
+        proof: None,
+    };
+    let failure = |path: &str, reason, discarded| Failure {
+        path: path.into(),
+        reason,
+        discarded,
+    };
+    // 多項失敗時，各自的原因不互相套用，也不指定哪一項已還原。
+    let mut b = Batch {
+        moving: true,
+        retained: true,
+        completed: 2,
+        failures: vec![
+            failure("from/a", Error::MissingParent, false),
+            failure("to/b", Error::Busy, false),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        describe(&b, true),
+        "已復原移動 2 項。至少 1 項的原檔已還原，但未能回收複本。2 項未完成復原。\
+         『a』，原位置的上層資料夾已不存在。『b』，項目使用中，請關閉使用它的程式後再試。"
+    );
+    // 回收紀錄不明的項目停止該批，不說已回收。
+    b = Batch {
+        moving: true,
+        arrived: vec![item("from/a")],
+        failures: vec![failure("to/a", Error::UnverifiedMove, true)],
+        uncertain: Some(item("to/a")),
+        skipped: 2,
+        ..Default::default()
+    };
+    let rest = "1 項已失效，不能再復原或重做。其餘 2 項未處理。請檢查來源與目的位置。";
+    assert_eq!(
+        describe(&b, true),
+        format!("『a』的原檔已還原，但無法確認複本是否已移到資源回收筒。{rest}")
+    );
+    b.redo = true;
+    assert_eq!(
+        describe(&b, false),
+        format!("『a』的複本已還原到目的位置，但無法確認原檔是否已移到資源回收筒。{rest}")
+    );
+    // 沒有還原的證據，只列原因。
+    b = Batch {
+        moving: true,
+        redo: true,
+        failures: (0..5)
+            .map(|i| failure(&format!("x{i}"), Error::Changed, true))
+            .collect(),
+        ..Default::default()
+    };
+    let text = describe(&b, false);
+    assert!(
+        text.starts_with("5 項未完成重做。『x0』，原項目已被替換。"),
+        "{text}"
+    );
+    assert!(text.ends_with("『x2』，原項目已被替換。另有 2 項未列出。5 項已失效，不能再復原或重做。請檢查來源與目的位置。"), "{text}");
+    assert!(!text.contains("已重做") && !text.contains("已還原"));
+}
+
+/// 一般失敗超過三筆時，回收不明的項目仍排在前面，各種數量不重複計算。
+#[test]
+fn unconfirmed_item_survives_the_limit() {
+    use crate::file_ops::{Error, Item, Key};
+    let failure = |path: String, reason, discarded| Failure {
+        path: path.into(),
+        reason,
+        discarded,
+    };
+    for (redo, verb) in [(false, "復原"), (true, "重做")] {
+        for (count, unknown) in [(2, true), (3, true), (4, true), (4, false)] {
+            let mut b = Batch {
+                moving: true,
+                redo,
+                completed: 2,
+                failures: (0..count)
+                    .map(|i| failure(format!("f{i}"), Error::Busy, false))
+                    .collect(),
+                ..Default::default()
+            };
+            if unknown {
+                b.failures
+                    .push(failure("X".into(), Error::UnverifiedMove, true));
+                b.skipped = 5;
+                b.uncertain = Some(Item {
+                    path: "X".into(),
+                    folder: false,
+                    key: Key(1, 1, 1),
+                    proof: None,
+                })
+            }
+            let text = describe(&b, !redo);
+            println!("{text}");
+            let lead = if unknown {
+                "『X』無法確認是否已移到資源回收筒。另有 "
+            } else {
+                ""
+            };
+            assert!(
+                text.starts_with(&format!(
+                    "已{verb}移動 2 項。{lead}{count} 項未完成{verb}。『f0』"
+                )),
+                "{text}"
+            );
+            let has = |s: &str, n: usize| assert_eq!(text.matches(s).count(), n, "{s}: {text}");
+            has("『X』", usize::from(unknown));
+            has("無法確認", usize::from(unknown));
+            has("使用中", count.min(3));
+            has("另有 1 項未列出。", usize::from(count == 4));
+            has("未列出", usize::from(count == 4));
+            has("1 項已失效", usize::from(unknown));
+            has("其餘 5 項未處理。", usize::from(unknown));
+            has("已還原", 0);
+        }
     }
 }

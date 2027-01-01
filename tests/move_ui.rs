@@ -177,6 +177,7 @@ fn move_cut(cx: &mut TestAppContext) {
     u.keys("ctrl-x ctrl-v");
     u.wait(false);
     assert!(u.notice().contains("已在此資料夾"), "{}", u.notice());
+    assert!(!u.notice().contains("已移動") && !u.notice().contains("複製"));
     assert!(u.board.available());
     assert_eq!(fs::read(u.root.join("a")).unwrap(), b"original");
 }
@@ -190,7 +191,8 @@ fn move_tabs(cx: &mut TestAppContext) {
     u.keys("shift-f10");
     u.click("context-action-5");
     u.wait(false);
-    assert!(u.notice().contains("已移動 1"), "{}", u.notice());
+    // 沒有連接回收筒也能移回。同一磁碟不提回收筒空間，也不列出零項。
+    assert_eq!(u.notice(), "已移動 1 項。可按 Ctrl+Z 嘗試復原。");
     assert!(!u.board.available());
     assert_eq!(parent.read_with(u.cx, |p, _| p.listing().row_count()), 0);
     assert_eq!(
@@ -204,8 +206,10 @@ fn move_tabs(cx: &mut TestAppContext) {
     u.keys("ctrl-z");
     u.wait(false);
     assert!(u.root.join("from/sub/inner/a").exists(), "{}", u.notice());
+    assert_eq!(u.notice(), "已復原移動 1 項。");
     u.keys("ctrl-y");
     u.wait(false);
+    assert_eq!(u.notice(), "已重做移動 1 項。");
     assert_eq!(
         fs::read(u.root.join("to/sub/inner/a")).unwrap(),
         b"original"
@@ -228,6 +232,11 @@ fn move_replace(cx: &mut TestAppContext) {
         u.click("copy-all");
         u.click(action);
         u.wait(false);
+        match action {
+            "copy-cancel" => assert_eq!(u.notice(), "已取消。2 項未移動。"),
+            "copy-skip" => assert_eq!(u.notice(), "已略過 2 個同名項目，例如『a』。"),
+            _ => assert_eq!(u.notice(), "已移動 2 項。可按 Ctrl+Z 嘗試復原。"),
+        }
         assert!(u.board.available());
     }
     assert_eq!(

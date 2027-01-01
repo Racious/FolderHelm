@@ -159,6 +159,51 @@ fn paste_and_refresh(cx: &mut TestAppContext) {
     u.keys("ctrl-z");
     assert!(u.notice().contains("回收筒"));
 }
+/// 對照 README 的時間與權限說明。
+#[gpui::test]
+fn copied_times_and_permissions(cx: &mut TestAppContext) {
+    use std::{os::windows::fs::FileTimesExt, time::Duration};
+    let mut u = open(cx, &["from/", "from/d/", "from/d/x", "from/f", "to/"]);
+    let from = u.root.join("from");
+    let old = std::time::SystemTime::now() - Duration::from_secs(86_400 * 30);
+    let names = ["d/x", "d", "f"];
+    for name in names {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(from.join(name))
+            .unwrap();
+        let times = fs::FileTimes::new().set_modified(old).set_created(old);
+        file.set_times(times).unwrap();
+    }
+    // 直接授權的項目沒有繼承標記 (I)，繼承而來的才有。
+    let direct = |path: PathBuf, args: &[&str]| {
+        let out = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().any(|l| l.contains(":(") && !l.contains("(I)"))
+    };
+    for name in ["f", "d"] {
+        direct(from.join(name), &["/grant", "*S-1-1-0:(R)"]);
+        assert!(direct(from.join(name), &[]));
+    }
+    u.tab("from");
+    u.keys("ctrl-a ctrl-c");
+    u.tab("to");
+    u.keys("ctrl-v");
+    u.wait(false);
+    for name in names {
+        let meta = fs::metadata(u.root.join("to").join(name)).unwrap();
+        let kept = [meta.modified().unwrap(), meta.created().unwrap()].map(|t| t == old);
+        assert_eq!(kept, [!meta.is_dir(), false], "{name}");
+        assert!(!direct(u.root.join("to").join(name), &[]), "{name}");
+    }
+}
 #[gpui::test]
 fn decisions(cx: &mut TestAppContext) {
     let mut u = open(cx, &["from/", "from/a", "from/b", "a", "b"]);

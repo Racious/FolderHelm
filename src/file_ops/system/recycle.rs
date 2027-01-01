@@ -19,6 +19,17 @@ pub(crate) struct Receipt {
     pub(crate) recycled: Item,
     info_key: Key,
 }
+#[cfg(test)]
+impl Receipt {
+    /// 供其他模組的假回收建立收據。沒有回收紀錄檔，以回收項目的識別碼代替。
+    pub(crate) fn for_test(original: Item, recycled: Item) -> Self {
+        Self {
+            info_key: recycled.key,
+            original,
+            recycled,
+        }
+    }
+}
 
 pub(crate) trait Recycler: Send + Sync {
     fn check_volume(&self, item: &Item) -> Result<()> {

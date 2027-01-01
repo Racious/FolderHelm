@@ -451,14 +451,14 @@ impl Pane {
     ) -> impl IntoElement + use<> {
         let count = self.count_label();
         let mut notice = self.notice().cloned();
-        let upload = notice
+        let split = notice
             .as_ref()
-            .and_then(|text| text.strip_suffix(super::copy::UPLOAD))
-            .map(|text| SharedString::from(text.to_owned()));
-        let warn = upload.is_some();
-        if warn {
-            notice = upload
-        }
+            .and_then(|text| super::copy::split_warning(text))
+            .map(|(text, warning)| (SharedString::from(text.to_owned()), warning));
+        let warning = split.map(|(text, warning)| {
+            notice = Some(text);
+            warning
+        });
         let roomy = !window_is_compact(window) && notice.is_none();
         let bar = div()
             .flex()
@@ -524,9 +524,14 @@ impl Pane {
                 )
             })
             .child(self.render_zoom(cx));
-        if !warn {
+        let Some(warning) = warning else {
             return bar.into_any_element();
-        }
+        };
+        let id = if warning == super::copy::UPLOAD {
+            "upload-warning"
+        } else {
+            "space-notice"
+        };
         div()
             .flex()
             .flex_col()
@@ -534,16 +539,16 @@ impl Pane {
             .w_full()
             .child(
                 div()
-                    .id("upload-warning")
-                    .debug_selector(|| "upload-warning".into())
+                    .id(id)
+                    .debug_selector(move || id.into())
                     .role(Role::Status)
-                    .aria_label(super::copy::UPLOAD)
+                    .aria_label(warning)
                     .px(px(17.))
                     .py(px(6.))
                     .text_size(px(13.))
                     .bg(theme::field())
                     .text_color(theme::accent())
-                    .child(super::copy::UPLOAD),
+                    .child(warning),
             )
             .child(bar)
             .into_any_element()

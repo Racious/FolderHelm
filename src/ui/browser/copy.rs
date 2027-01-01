@@ -3,7 +3,7 @@ use super::{Browser, Pane, operations::failure_name};
 use crate::{
     cli::Location,
     file_ops::{
-        Batch,
+        Batch, Error,
         clipboard::{self, Clipboard},
         copy::{Choice, Monitor, Progress, Report, copy},
     },
@@ -12,13 +12,22 @@ use crate::{
 use futures::{StreamExt, channel::mpsc};
 use gpui::{Context, Entity, EventEmitter, FocusHandle, Role, Window, div, prelude::*, px};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, mpsc::Sender},
     time::{Duration, Instant},
 };
 
-pub(super) const UPLOAD: &str =
-    "若目的為雲端磁碟，檔案可能仍在上傳，請確認同步完成再清空資源回收筒。";
+/// 有跨磁碟項目確實移到資源回收筒時，接在訊息最後。
+const SPACE: &str = "跨磁碟移動的原檔在資源回收筒，清空後才會釋放空間。";
+/// 目的為非 NTFS 時取代 `SPACE`。
+pub(super) const UPLOAD: &str = "跨磁碟移動的原檔在資源回收筒，清空後才會釋放空間。若目的為雲端磁碟，檔案可能仍在上傳，請先確認同步完成，再決定是否清空。";
+/// 底列會截斷長訊息，結尾的提醒改列在上方。傳回其餘訊息與提醒。
+pub(super) fn split_warning(text: &str) -> Option<(&str, &'static str)> {
+    [UPLOAD, SPACE]
+        .into_iter()
+        .find_map(|warning| Some((text.strip_suffix(warning)?, warning)))
+}
 pub(super) enum Transfer {
     Copy,
     Cut,
@@ -27,7 +36,7 @@ pub(super) enum Transfer {
 }
 pub(super) struct Cut {
     seq: u32,
-    paths: std::collections::HashSet<PathBuf>,
+    paths: HashSet<PathBuf>,
 }
 impl Pane {
     pub fn is_cut(&self, index: u32) -> bool {
@@ -282,6 +291,7 @@ impl Browser {
             Ok(paths) => paths,
             Err(e) => return source.update(cx, |p, cx| p.message(format!("{e}。"), cx)),
         };
+        let total = moving.then_some(paths.len());
         let (tx, mut rx) = mpsc::unbounded();
         let control = Arc::new(Control::default());
         let mut worker = Worker {
@@ -306,7 +316,9 @@ impl Browser {
                     copy(paths, &dest, &mut worker)
                 };
                 let hint = match (report.created.first(), recycler) {
-                    _ if !report.moved.is_empty() => "可按 Ctrl+Z 嘗試復原。",
+                    _ if report.moved.iter().any(|(_, i)| !i.unverified()) => {
+                        "可按 Ctrl+Z 嘗試復原。"
+                    }
                     (Some(item), Some(bin)) => undo_hint(bin.check_volume(item)),
                     _ => "未連接資源回收筒，無法用 Ctrl+Z 復原。",
                 };
@@ -373,7 +385,7 @@ impl Browser {
                                         &root,
                                         report,
                                         hint,
-                                        moving,
+                                        total,
                                         clear_error,
                                         cx,
                                     )
@@ -401,32 +413,14 @@ impl Browser {
         dest: &Path,
         mut r: Report,
         hint: &str,
-        moving: bool,
+        // 只有移動才有，為剪下的頂層項目數。
+        total: Option<usize>,
         clear_error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let mut text = String::new();
-        let unverified = r
-            .moved
-            .iter()
-            .filter(|(_, after)| after.unverified())
-            .count();
-        if unverified > 0 {
-            text.push_str(&format!("{unverified} 項已移動，但無法確認，未加入復原。"))
-        }
-        if let Some(warning) = r.partial_warning() {
-            text.push_str(warning)
-        }
-        if let Some((path, error)) = r.failures.first() {
-            text.push_str(&format!("『{}』，{error}。", failure_name(path)))
-        }
-        if r.cancelled {
-            text.push_str("已取消。")
-        }
-        if r.incomplete > 0 {
-            text.push_str(&format!("{} 項未完成。", r.incomplete))
-        }
-        if moving {
+        let text = if let Some(total) = total {
+            // 歷史登記會取走跨磁碟的紀錄，訊息要先產生。
+            let text = move_notice(&r, total, hint, clear_error);
             self.files.history.moved(&mut r);
             let removed = Batch {
                 moved: r.moved.iter().map(|(from, _)| from.clone()).collect(),
@@ -436,34 +430,10 @@ impl Browser {
             for pane in self.panes() {
                 pane.update(cx, |p, cx| p.trash_changed(&removed, false, cx))
             }
-            let copied = r.created.len() - r.moved.len() - r.uncertain.len();
-            text.push_str(&format!(
-                "已移動 {} 項，只完成複製 {copied} 項。",
-                r.moved.len()
-            ));
-            if copied > 0 {
-                text.push_str("僅複製的項目未回收來源，請檢查兩處內容。")
-            }
-            if !r.uncertain.is_empty() {
-                text.push_str("另有一項無法確認回收紀錄，不列入復原。")
-            }
-            if r.created.is_empty() && r.failures.is_empty() && !r.cancelled {
-                text.push_str("已略過。")
-            }
-            if r.moved.len() > unverified || copied > 0 {
-                text.push_str(hint)
-            }
-            if let Some(e) = clear_error {
-                text.push_str(&format!("{e}，未清空剪貼簿。"))
-            }
-            if r.upload {
-                text.push_str(UPLOAD)
-            }
-        } else if !r.created.is_empty() {
-            text.push_str(&format!("已寫入 {} 個頂層項目。{hint}", r.created.len()))
-        } else if text.is_empty() {
-            text.push_str("已略過，未寫入項目。")
-        }
+            text
+        } else {
+            copy_notice(&r, hint)
+        };
         let batch = Batch {
             restoring: true,
             moved: r.created,
@@ -490,7 +460,7 @@ impl Browser {
                 }
             })
         }
-        if !moving {
+        if total.is_none() {
             self.files.history.copied(batch.moved)
         }
     }
@@ -707,6 +677,125 @@ impl Browser {
     }
 }
 
+fn copy_notice(r: &Report, hint: &str) -> String {
+    let mut text = String::new();
+    if let Some(warning) = r.partial_warning() {
+        text.push_str(warning)
+    }
+    if let Some((path, error)) = r.failures.first() {
+        text.push_str(&format!("『{}』，{error}。", failure_name(path)))
+    }
+    if r.cancelled {
+        text.push_str("已取消。")
+    }
+    if r.incomplete > 0 {
+        text.push_str(&format!("{} 項未完成。", r.incomplete))
+    }
+    if !r.created.is_empty() {
+        text.push_str(&format!("已寫入 {} 個頂層項目。{hint}", r.created.len()))
+    } else if text.is_empty() {
+        text.push_str("已略過，未寫入項目。")
+    }
+    text
+}
+
+/// 先說實際結果，再列原因。底列只有一行，後段可能被截斷。
+fn move_notice(r: &Report, total: usize, hint: &str, clear_error: Option<&str>) -> String {
+    const SKIPPED: Error = Error::Invalid("同名，已略過");
+    let mut text = String::new();
+    let moved: HashSet<_> = r.moved.iter().map(|(_, after)| &after.path).collect();
+    // 回收狀態不明時，最後一個寫入的就是那一項，另外說明。
+    let known = r.created.len() - r.uncertain.len().min(r.created.len());
+    let left = || {
+        r.created[..known]
+            .iter()
+            .filter(|item| !moved.contains(&item.path))
+    };
+    // 檔案寫入成功才會列入。資料夾一建立就列入，不能證明內容完整。
+    let folders = left().filter(|item| item.folder).count();
+    let files = left().count() - folders;
+    let mut results = Vec::new();
+    if !moved.is_empty() {
+        results.push(format!("已移動 {} 項", moved.len()))
+    }
+    if files > 0 {
+        results.push(format!("只完成複製 {files} 項"))
+    }
+    if folders > 0 {
+        results.push(format!("{folders} 個資料夾已寫入目的位置，內容可能不完整"))
+    }
+    if !results.is_empty() {
+        text = results.join("，") + "。"
+    }
+    if files + folders > 0 {
+        text.push_str(if folders == 0 {
+            "僅複製的"
+        } else {
+            "未完成移動的"
+        });
+        text.push_str("項目未回收來源，請檢查兩處內容。")
+    }
+    let unverified = r.moved.iter().filter(|(_, i)| i.unverified()).count();
+    if unverified > 0 {
+        text.push_str(&format!(
+            "其中 {unverified} 項已移動，但無法確認，未加入復原。"
+        ))
+    }
+    if let Some(item) = r.uncertain.first() {
+        text.push_str(&format!(
+            "『{}』已寫入目的位置，但無法確認原項目是否已移到資源回收筒，不列入復原。",
+            failure_name(&item.path)
+        ))
+    }
+    if let Some(warning) = r.partial_warning() {
+        text.push_str(warning)
+    }
+    if r.cancelled {
+        text.push_str("已取消。")
+    }
+    // 每個頂層項目只有一個結果。Report.incomplete 含資料夾內容與只差回收的複本，不能直接相加。
+    let skips = r.failures.iter().filter(|(_, e)| *e == SKIPPED).count();
+    let rest = total.saturating_sub(r.created.len() + skips);
+    if rest > 0 {
+        text.push_str(&if files + folders > 0 {
+            format!("另有 {rest} 項未寫入。")
+        } else {
+            format!("{rest} 項未移動。")
+        })
+    }
+    let mut failed = r
+        .failures
+        .iter()
+        .filter(|(_, e)| !matches!(e, Error::UnverifiedMove) && *e != SKIPPED);
+    if let Some((path, error)) = failed.next() {
+        text.push_str(&format!("『{}』，{error}。", failure_name(path)));
+        let more = failed.count();
+        if more > 0 {
+            text.push_str(&format!("另有 {more} 筆失敗。"))
+        }
+    }
+    if let Some((path, _)) = r.failures.iter().find(|(_, e)| *e == SKIPPED) {
+        text.push_str(&format!(
+            "已略過 {skips} 個同名項目{}『{}』。",
+            if skips > 1 { "，例如" } else { "" },
+            failure_name(path)
+        ));
+    }
+    if text.is_empty() {
+        text.push_str("沒有移動任何項目。")
+    }
+    if r.moved.len() > unverified || files + folders > 0 {
+        text.push_str(hint)
+    }
+    if let Some(e) = clear_error {
+        text.push_str(&format!("{e}，未清空剪貼簿。"))
+    }
+    if !r.across.is_empty() {
+        text.push_str(if r.upload { UPLOAD } else { SPACE })
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,10 +816,550 @@ mod tests {
         r.moved.push((item("from/a", 1), r.created[0].clone()));
         b.update(cx, |b, cx| {
             let pane = b.pane().clone();
-            b.finish_copy(&pane, Path::new("to"), r, "", true, None, cx);
+            b.finish_copy(&pane, Path::new("to"), r, "", Some(2), None, cx);
             let text = pane.read(cx).notice().unwrap();
             assert!(text.contains("已移動 1 項，只完成複製 1 項") && text.contains("未回收來源"));
         });
+    }
+    /// 兩端位於同一個真實 NTFS，以 `simulated_cross` 模擬跨磁碟，回收筒換成測試資料夾。
+    mod moves {
+        use super::*;
+        use crate::file_ops::{
+            Action, Error, FileOps, Item, Local, Receipt, Recycler, Result,
+            copy::{move_items, simulated_cross},
+        };
+        use std::{fs, fs::File};
+
+        const HINT: &str = "可按 Ctrl+Z 嘗試復原。";
+        const SPACE_TEXT: &str = "跨磁碟移動的原檔在資源回收筒，清空後才會釋放空間。";
+        const BOTH: &str = "僅複製的項目未回收來源，請檢查兩處內容。";
+
+        /// 依檔名指定回收或還原的結果，其餘照常移動。
+        #[derive(Default)]
+        struct Bin {
+            dir: PathBuf,
+            recycle: Mutex<Vec<(&'static str, Error)>>,
+            restore: Mutex<Vec<(&'static str, Error)>>,
+        }
+        fn planned(list: &Mutex<Vec<(&'static str, Error)>>, path: &Path) -> Option<Error> {
+            let list = list.lock().unwrap();
+            let found = list.iter().find(|(name, _)| path.ends_with(name));
+            found.map(|(_, e)| e.clone())
+        }
+        fn at(path: PathBuf, folder: bool) -> Item {
+            let key = Local.inspect(&path, folder).unwrap().key;
+            Item {
+                path,
+                folder,
+                key,
+                proof: None,
+            }
+        }
+        impl Recycler for Bin {
+            fn check_size(&self, _: &Item, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn inspect(&self, path: &Path, folder: bool) -> Result<Item> {
+                Local.inspect(path, folder)
+            }
+            fn notify(&self) {}
+            fn recycle_checked(
+                &self,
+                item: &Item,
+                verify: &mut dyn FnMut(&File) -> Result<()>,
+            ) -> Result<Receipt> {
+                use std::os::windows::fs::OpenOptionsExt;
+                let error = planned(&self.recycle, &item.path);
+                if let Some(e) = error.clone().filter(|e| *e != Error::UnverifiedMove) {
+                    return Err(e);
+                }
+                // 與正式流程相同，磁碟查詢之後才核對身分。
+                if Local.inspect(&item.path, item.folder)?.key != item.key {
+                    return Err(Error::Changed);
+                }
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(0x0200_0000)
+                    .open(&item.path)?;
+                verify(&file)?;
+                drop(file);
+                let name = windows::core::GUID::new().unwrap().to_u128();
+                let to = self.dir.join(format!("{name:032x}"));
+                fs::rename(&item.path, &to)?;
+                match error {
+                    Some(e) => Err(e),
+                    None => {
+                        let recycled = at(to, item.folder);
+                        Ok(Receipt::for_test(item.clone(), recycled))
+                    }
+                }
+            }
+            fn restore(&self, r: &Receipt) -> Result<Item> {
+                if let Some(e) = planned(&self.restore, &r.original.path) {
+                    return Err(e);
+                }
+                if r.original.path.exists() {
+                    return Err(Error::Exists);
+                }
+                fs::rename(&r.recycled.path, &r.original.path)?;
+                Ok(at(r.original.path.clone(), r.original.folder))
+            }
+        }
+
+        pub(super) struct Watch(Box<dyn FnMut(&Progress) -> bool>);
+        impl Monitor for Watch {
+            fn proceed(&mut self, p: &Progress) -> bool {
+                (self.0)(p)
+            }
+            fn conflict(&mut self, _: &Path) -> Choice {
+                Choice::Skip
+            }
+        }
+        pub(super) fn go() -> Watch {
+            Watch(Box::new(|_| true))
+        }
+
+        pub(super) struct Case {
+            root: PathBuf,
+            bin: Arc<Bin>,
+        }
+        impl Case {
+            pub(super) fn new(files: &[&str]) -> Self {
+                let root = std::env::temp_dir().join(format!(
+                    "folderhelm-notice-{:032x}",
+                    windows::core::GUID::new().unwrap().to_u128()
+                ));
+                fs::create_dir(&root).unwrap();
+                for dir in ["from", "to", "bin"] {
+                    fs::create_dir(root.join(dir)).unwrap()
+                }
+                for f in files {
+                    let path = root.join(f);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, "original").unwrap()
+                }
+                let bin = Arc::new(Bin {
+                    dir: root.join("bin"),
+                    ..Default::default()
+                });
+                Self { root, bin }
+            }
+            fn paths(&self, names: &[&str]) -> Vec<PathBuf> {
+                names
+                    .iter()
+                    .map(|n| self.root.join("from").join(n))
+                    .collect()
+            }
+            pub(super) fn cross(&self, names: &[&str], mut watch: Watch) -> Report {
+                simulated_cross(
+                    self.paths(names),
+                    &self.root.join("to"),
+                    &mut watch,
+                    self.bin.as_ref(),
+                )
+            }
+            fn local(&self, names: &[&str]) -> Report {
+                move_items(
+                    self.paths(names),
+                    &self.root.join("to"),
+                    &mut go(),
+                    self.bin.as_ref(),
+                )
+            }
+            fn has(&self, path: &str) -> bool {
+                self.root.join(path).exists()
+            }
+            fn names(&self) -> usize {
+                fs::read_dir(self.root.join("bin")).unwrap().count()
+            }
+        }
+        impl Drop for Case {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.root).unwrap()
+            }
+        }
+
+        struct Ui<'a>(Entity<Browser>, &'a mut gpui::VisualTestContext, PathBuf);
+        fn open<'a>(cx: &'a mut TestAppContext, c: &Case) -> Ui<'a> {
+            cx.executor().allow_parking();
+            cx.update(crate::ui::init);
+            let to = c.root.join("to");
+            let (b, cx) =
+                cx.add_window_view(|w, cx| Browser::new(Location::Folder(to.clone()), w, cx));
+            cx.simulate_resize(gpui::size(px(750.), px(500.)));
+            b.update(cx, |b, cx| {
+                b.set_file_ops(Arc::new(Local), cx);
+                b.set_recycler(c.bin.clone(), cx)
+            });
+            cx.run_until_parked();
+            Ui(b, cx, to)
+        }
+        impl Ui<'_> {
+            fn notice(&mut self) -> String {
+                let text = self
+                    .0
+                    .read_with(self.1, |b, cx| b.pane().read(cx).notice().cloned());
+                println!("{}", text.as_deref().unwrap_or_default());
+                text.unwrap_or_default().to_string()
+            }
+            /// 走正式的完成處理，包含歷史登記。
+            fn finish(&mut self, total: usize, r: Report, error: Option<&str>) -> String {
+                let to = self.2.clone();
+                self.0.update(self.1, |b, cx| {
+                    let pane = b.pane().clone();
+                    b.finish_copy(&pane, &to, r, HINT, Some(total), error, cx)
+                });
+                self.1.run_until_parked();
+                self.notice()
+            }
+            fn replay(&mut self, action: Action) -> String {
+                self.0.update(self.1, |b, cx| {
+                    b.pane().update(cx, |_, cx| {
+                        cx.emit(super::super::super::operations::Request::Run(action))
+                    })
+                });
+                for _ in 0..2000 {
+                    self.1.run_until_parked();
+                    if !self.0.read_with(self.1, |b, _| b.file_busy()) {
+                        return self.notice();
+                    }
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                panic!("操作未結束")
+            }
+            /// 依序為只提醒空間、連同上傳提醒。
+            fn warnings(&mut self) -> [bool; 2] {
+                ["space-notice", "upload-warning"].map(|id| {
+                    self.1
+                        .debug_bounds(id)
+                        .is_some_and(|b| b.size.height > px(0.) && b.size.width > px(0.))
+                })
+            }
+        }
+
+        #[gpui::test]
+        fn space_follows_the_recycled_originals(cx: &mut TestAppContext) {
+            let c = Case::new(&["from/a", "from/b", "from/c", "from/d/x", "from/e", "from/f"]);
+            let mut ui = open(cx, &c);
+            // 同一磁碟。
+            let r = c.local(&["a"]);
+            assert_eq!(ui.finish(1, r, None), format!("已移動 1 項。{HINT}"));
+            assert_eq!(ui.warnings(), [false; 2]);
+            // 跨磁碟，含資料夾。
+            let r = c.cross(&["b", "d"], go());
+            assert_eq!((r.across.len(), c.names()), (2, 2));
+            assert_eq!(
+                ui.finish(2, r, None),
+                format!("已移動 2 項。{HINT}{SPACE_TEXT}")
+            );
+            assert_eq!(ui.warnings(), [true, false]);
+            // 目的為非 NTFS，兩項提醒合為一段。
+            let mut r = c.cross(&["c"], go());
+            r.upload = true;
+            let text = ui.finish(1, r, None);
+            assert_eq!(text, format!("已移動 1 項。{HINT}{UPLOAD}"));
+            for s in ["清空後才會釋放空間", "資源回收筒", "同步完成"] {
+                assert_eq!(text.matches(s).count(), 1, "{s}")
+            }
+            assert_eq!(ui.warnings(), [false, true]);
+            // 同一批有同磁碟與跨磁碟，只提示一次。
+            let mut r = c.local(&["e"]);
+            let other = c.cross(&["f"], go());
+            r.created.extend(other.created);
+            r.moved.extend(other.moved);
+            r.across.extend(other.across);
+            assert_eq!(
+                ui.finish(2, r, None),
+                format!("已移動 2 項。{HINT}{SPACE_TEXT}")
+            );
+            // 一般複製不受影響，也不殘留先前的提醒。
+            let r = Report {
+                created: vec![at(c.root.join("to/a"), false)],
+                ..Default::default()
+            };
+            let to = c.root.join("to");
+            ui.0.update(ui.1, |b, cx| {
+                let pane = b.pane().clone();
+                b.finish_copy(&pane, &to, r, HINT, None, None, cx)
+            });
+            ui.1.run_until_parked();
+            assert_eq!(ui.notice(), format!("已寫入 1 個頂層項目。{HINT}"));
+            assert_eq!(ui.warnings(), [false; 2]);
+        }
+
+        #[gpui::test]
+        fn results_are_counted_once(cx: &mut TestAppContext) {
+            let c = Case::new(&[
+                "from/a", "from/b", "from/c", "from/d/x", "from/d/y", "from/e", "to/c", "from/g",
+                "from/h",
+            ]);
+            let mut ui = open(cx, &c);
+            let plan =
+                |list: &[(&'static str, Error)]| *c.bin.recycle.lock().unwrap() = list.to_vec();
+            // 取消前、略過，都沒有寫入。
+            let r = c.cross(&["a"], Watch(Box::new(|_| false)));
+            assert_eq!(ui.finish(1, r, None), "已取消。1 項未移動。");
+            let r = c.cross(&["c"], go());
+            assert_eq!(ui.finish(1, r, None), "已略過 1 個同名項目『c』。");
+            // 無法回收，只有複本。
+            plan(&[("a", Error::Invalid("找不到此磁碟的資源回收筒"))]);
+            let r = c.cross(&["a"], go());
+            assert_eq!(
+                ui.finish(1, r, None),
+                format!("只完成複製 1 項。{BOTH}『a』，找不到此磁碟的資源回收筒。{HINT}")
+            );
+            assert!(c.has("from/a") && c.has("to/a"));
+            assert_eq!(ui.warnings(), [false; 2]);
+            // 成功、只複製、略過與失敗各計一次。
+            plan(&[("e", Error::Busy)]);
+            let r = c.cross(&["b", "c", "e", "missing"], go());
+            assert_eq!(
+                ui.finish(4, r, Some("剪貼簿使用中")),
+                format!(
+                    "已移動 1 項，只完成複製 1 項。{BOTH}另有 1 項未寫入。『missing』，找不到原項目，可能已被移動或刪除。\
+                     另有 1 筆失敗。已略過 1 個同名項目『c』。{HINT}剪貼簿使用中，未清空剪貼簿。{SPACE_TEXT}"
+                )
+            );
+            // 資料夾內有檔案無法讀取，不能當成完整複製。
+            plan(&[]);
+            let lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                let mut o = fs::OpenOptions::new();
+                o.read(true)
+                    .share_mode(0)
+                    .open(c.root.join("from/d/y"))
+                    .unwrap()
+            };
+            let mut r = c.cross(&["d"], go());
+            drop(lock);
+            assert!(r.across.is_empty() && c.has("from/d/x") && c.has("to/d/x"));
+            r.possible_partial = true;
+            let text = ui.finish(1, r, None);
+            assert!(
+                text.starts_with("1 個資料夾已寫入目的位置，內容可能不完整。未完成移動的項目未回收來源，請檢查兩處內容。目的資料夾可能留有 .partial 暫存檔。『y』，"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("只完成複製") && !text.contains("已移動"),
+                "{text}"
+            );
+            // 第一項完成後取消。
+            let stop = Watch(Box::new(|p| p.scanning || p.name != "h"));
+            let r = c.cross(&["g", "h"], stop);
+            assert_eq!(
+                ui.finish(2, r, None),
+                format!("已移動 1 項。已取消。1 項未移動。{HINT}{SPACE_TEXT}")
+            );
+            assert!(c.has("from/h") && !c.has("to/h"));
+        }
+
+        #[gpui::test]
+        fn unconfirmed_recycling_is_not_success(cx: &mut TestAppContext) {
+            let c = Case::new(&["from/a", "from/b", "from/c"]);
+            let mut ui = open(cx, &c);
+            *c.bin.recycle.lock().unwrap() = vec![("b", Error::UnverifiedMove)];
+            let unknown = "『b』已寫入目的位置，但無法確認原項目是否已移到資源回收筒，不列入復原。";
+            let r = c.cross(&["a", "b", "c"], go());
+            assert_eq!(
+                ui.finish(3, r, None),
+                format!("已移動 1 項。{unknown}1 項未移動。{HINT}{SPACE_TEXT}")
+            );
+            // 沒有其他成功項目時，不提示復原或空間。
+            fs::write(c.root.join("from/b"), "original").unwrap();
+            fs::remove_file(c.root.join("to/b")).unwrap();
+            let r = c.cross(&["b"], go());
+            assert_eq!(ui.finish(1, r, None), unknown);
+            assert_eq!(ui.warnings(), [false; 2]);
+        }
+
+        #[gpui::test]
+        fn folder_data_refusal_is_kept(cx: &mut TestAppContext) {
+            let c = Case::new(&["from/d/sub/x"]);
+            let mut ui = open(cx, &c);
+            fs::write(c.root.join("from/d/sub:note"), "tag").unwrap();
+            let r = c.cross(&["d"], go());
+            let text = ui.finish(1, r, None);
+            assert!(
+                text.starts_with("1 項未移動。『sub』，") && text.contains("附加資料"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("已移動") && !text.contains("複製 "),
+                "{text}"
+            );
+            assert!(c.has("from/d/sub/x") && !c.has("to/d"));
+            assert_eq!(c.names(), 0);
+        }
+
+        #[gpui::test]
+        fn undo_names_the_restored_original_first(cx: &mut TestAppContext) {
+            let c = Case::new(&["from/a"]);
+            let mut ui = open(cx, &c);
+            let r = c.cross(&["a"], go());
+            ui.finish(1, r, None);
+            // 目的磁碟沒有資源回收筒，複本永遠無法回收。
+            *c.bin.recycle.lock().unwrap() =
+                vec![("to/a", Error::Invalid("找不到此磁碟的資源回收筒"))];
+            let text = ui.replay(Action::Undo);
+            assert!(c.has("from/a") && c.has("to/a"));
+            assert_eq!(
+                text,
+                "原檔已還原，複本未能移到資源回收筒，目的位置仍有同名項目。1 項未完成復原。『a』，找不到此磁碟的資源回收筒。\
+                 1 項已失效，不能再復原或重做。"
+            );
+        }
+
+        /// 目的複本換成同名的其他檔案，身分不同就不能回收，也不能當成原複本。
+        #[gpui::test]
+        fn undo_never_vouches_for_a_replaced_copy(cx: &mut TestAppContext) {
+            let no_bin = Error::Invalid("找不到此磁碟的資源回收筒");
+            for blocked in [false, true] {
+                let c = Case::new(&["from/a"]);
+                let mut ui = open(cx, &c);
+                let r = c.cross(&["a"], go());
+                ui.finish(1, r, None);
+                let copy = c.root.join("to/a");
+                fs::rename(&copy, c.root.join("moved-away")).unwrap();
+                fs::write(&copy, "stranger").unwrap();
+                if blocked {
+                    *c.bin.recycle.lock().unwrap() = vec![("to/a", no_bin.clone())]
+                }
+                let text = ui.replay(Action::Undo);
+                assert_eq!(fs::read(&copy).unwrap(), b"stranger");
+                assert_eq!(fs::read(c.root.join("from/a")).unwrap(), b"original");
+                assert_eq!(c.names(), 0);
+                // 永久失效，兩邊都不留紀錄。
+                let counts = ui.0.read_with(ui.1, |b, _| b.files.history.counts());
+                assert_eq!(counts, (0, 0));
+                assert_eq!(
+                    text,
+                    if blocked {
+                        // 磁碟不支援回收時尚未核對身分，只能說明有同名項目。
+                        "原檔已還原，複本未能移到資源回收筒，目的位置仍有同名項目。\
+                         1 項未完成復原。『a』，找不到此磁碟的資源回收筒。1 項已失效，不能再復原或重做。"
+                    } else {
+                        "原檔已還原，但無法確認來源與目的位置目前的項目。\
+                         1 項未完成復原。『a』，原項目已被替換。1 項已失效，不能再復原或重做。請檢查來源與目的位置。"
+                    }
+                );
+            }
+        }
+
+        /// 第一次復原只差回收，再試之前複本被換掉。
+        #[gpui::test]
+        fn retry_checks_the_copy_again(cx: &mut TestAppContext) {
+            let c = Case::new(&["from/a", "from/b"]);
+            let mut ui = open(cx, &c);
+            let r = c.cross(&["a", "b"], go());
+            ui.finish(2, r, None);
+            *c.bin.recycle.lock().unwrap() = vec![("to/b", Error::Busy)];
+            ui.replay(Action::Undo);
+            c.bin.recycle.lock().unwrap().clear();
+            let copy = c.root.join("to/b");
+            fs::rename(&copy, c.root.join("moved-away")).unwrap();
+            fs::write(&copy, "stranger").unwrap();
+            assert_eq!(
+                ui.replay(Action::Undo),
+                "原檔已還原，但無法確認來源與目的位置目前的項目。\
+                 1 項未完成復原。『b』，原項目已被替換。1 項已失效，不能再復原或重做。請檢查來源與目的位置。"
+            );
+            assert_eq!(fs::read(&copy).unwrap(), b"stranger");
+            // 重做 a 時原檔在複本還原之後才無法確認。
+            *c.bin.recycle.lock().unwrap() = vec![("from/a", Error::Unconfirmed)];
+            assert_eq!(
+                ui.replay(Action::Redo),
+                "複本已還原到目的位置，但無法確認來源與目的位置目前的項目。\
+                 1 項未完成重做。『a』，無法確認是否為原項目。1 項已失效，不能再復原或重做。請檢查來源與目的位置。"
+            );
+            assert!(c.has("from/a") && c.has("to/a"));
+        }
+
+        /// 回收不明的項目排在多筆失敗之後，仍須看得到名稱與狀態。
+        #[gpui::test]
+        fn unconfirmed_replay_is_never_hidden(cx: &mut TestAppContext) {
+            for redo in [false, true] {
+                let c = Case::new(&["from/a", "from/b", "from/c", "from/d", "from/e", "from/f"]);
+                let mut ui = open(cx, &c);
+                let r = c.cross(&["a", "b", "c", "d", "e", "f"], go());
+                ui.finish(6, r, None);
+                let [b, c_, d, e] = if redo {
+                    assert_eq!(ui.replay(Action::Undo), "已復原移動 6 項。");
+                    ["from/b", "from/c", "from/d", "from/e"]
+                } else {
+                    ["to/b", "to/c", "to/d", "to/e"]
+                };
+                *c.bin.recycle.lock().unwrap() = vec![
+                    (b, Error::Busy),
+                    (c_, Error::Busy),
+                    (d, Error::Denied),
+                    (e, Error::UnverifiedMove),
+                ];
+                let (action, verb, state) = if redo {
+                    (Action::Redo, "重做", "複本已還原到目的位置。")
+                } else {
+                    (Action::Undo, "復原", "原檔已還原，但未能回收複本。")
+                };
+                let busy = "項目使用中，請關閉使用它的程式後再試";
+                assert_eq!(
+                    ui.replay(action.clone()),
+                    format!(
+                        "已{verb}移動 1 項。『e』無法確認是否已移到資源回收筒。至少 1 項的{state}\
+                         另有 3 項未完成{verb}。『b』，{busy}。『c』，{busy}。『d』，權限不足，無法完成操作。\
+                         1 項已失效，不能再復原或重做。其餘 1 項未處理。請檢查來源與目的位置。"
+                    )
+                );
+                // 不明的項目不再重試，其餘四項可以完成。
+                c.bin.recycle.lock().unwrap().clear();
+                assert_eq!(ui.replay(action), format!("已{verb}移動 4 項。"));
+            }
+        }
+
+        #[gpui::test]
+        fn undo_and_redo_say_where_things_are(cx: &mut TestAppContext) {
+            let c = Case::new(&["from/a", "from/b"]);
+            let mut ui = open(cx, &c);
+            let plan =
+                |list: &[(&'static str, Error)]| *c.bin.recycle.lock().unwrap() = list.to_vec();
+            let r = c.cross(&["a", "b"], go());
+            ui.finish(2, r, None);
+            // 兩項都已還原原檔，但只有一個複本能回收。
+            plan(&[("to/b", Error::Busy)]);
+            let busy = "1 項未完成復原。『b』，項目使用中，請關閉使用它的程式後再試。";
+            let kept = "原檔已還原，複本未能移到資源回收筒，目的位置仍有同名項目。";
+            assert_eq!(
+                ui.replay(Action::Undo),
+                format!("已復原移動 1 項。另有 1 項的{kept}{busy}")
+            );
+            assert!(c.has("from/b") && c.has("to/b") && c.has("from/a") && !c.has("to/a"));
+            assert_eq!(ui.warnings(), [false; 2]);
+            // 再試一次仍無法回收，不得以零項成功開頭。
+            assert_eq!(ui.replay(Action::Undo), format!("{kept}{busy}"));
+            plan(&[]);
+            assert_eq!(ui.replay(Action::Undo), "已復原移動 1 項。");
+            // 複本已還原，原檔無法回收。
+            plan(&[("from/a", Error::Busy)]);
+            let text = ui.replay(Action::Redo);
+            assert_eq!(
+                text,
+                "已重做移動 1 項。另有 1 項的複本已還原到目的位置，原檔未移到資源回收筒。\
+                 1 項未完成重做。『a』，項目使用中，請關閉使用它的程式後再試。"
+            );
+            assert!(c.has("from/a") && c.has("to/a") && !c.has("from/b"));
+            plan(&[]);
+            assert_eq!(ui.replay(Action::Redo), "已重做移動 1 項。");
+            // 還原前就失敗，不聲稱兩端狀態。
+            *c.bin.restore.lock().unwrap() = vec![
+                ("from/a", Error::MissingParent),
+                ("from/b", Error::MissingParent),
+            ];
+            let text = ui.replay(Action::Undo);
+            assert!(text.starts_with("2 項未完成復原。『"), "{text}");
+            assert_eq!(text.matches("原位置的上層資料夾已不存在").count(), 2);
+            assert!(
+                !text.contains("已還原") && !text.contains("已復原"),
+                "{text}"
+            );
+        }
     }
     #[gpui::test]
     fn upload_notice(cx: &mut TestAppContext) {
@@ -738,6 +1367,7 @@ mod tests {
         cx.update(crate::ui::init);
         let (b, cx) = cx.add_window_view(|w, cx| Browser::new(Location::Demo, w, cx));
         cx.simulate_resize(gpui::size(px(750.), px(500.)));
+        let case = moves::Case::new(&["from/file"]);
         for (moved, upload) in [(false, false), (true, false), (true, true), (false, false)] {
             b.update(cx, |b, cx| {
                 let pane = b.pane().clone();
@@ -748,9 +1378,14 @@ mod tests {
                     proof: None,
                 };
                 let mut r = Report::default();
-                r.upload = upload;
-                r.created.push(item.clone());
-                if moved {
+                if upload {
+                    // 上傳提醒只隨實際的跨磁碟回收紀錄出現。
+                    r = case.cross(&["file"], moves::go());
+                    r.upload = true
+                } else {
+                    r.created.push(item.clone())
+                }
+                if moved && !upload {
                     r.moved.push((
                         Item {
                             path: "from/file".into(),
@@ -764,7 +1399,7 @@ mod tests {
                     Path::new("to"),
                     r,
                     &"長訊息".repeat(100),
-                    true,
+                    Some(1),
                     None,
                     cx,
                 );
