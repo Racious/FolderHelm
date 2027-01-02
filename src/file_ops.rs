@@ -42,7 +42,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::UnverifiedMove => "已移到資源回收筒，但無法由 Ctrl+Z 復原",
+            Self::UnverifiedMove => "無法確認是否已移到資源回收筒，也無法透過操作紀錄復原或重做",
             Self::MissingParent => "原位置的上層資料夾已不存在",
             Self::RecycleSettings => "無法確認資源回收筒設定",
             Self::Missing => "找不到原項目，可能已被移動或刪除",
@@ -62,6 +62,14 @@ impl std::fmt::Display for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// 復原與重做的方向都可能用到，不寫死快捷鍵，也不斷言位置。
+#[test]
+fn unverified_move_is_neutral() {
+    let text = Error::UnverifiedMove.to_string();
+    assert!(text.starts_with("無法確認是否已移到資源回收筒"), "{text}");
+    assert!(!text.contains("Ctrl"), "{text}");
+}
 
 pub fn validate(name: &str) -> Result<()> {
     let fail = |s| Err(Error::Invalid(s));

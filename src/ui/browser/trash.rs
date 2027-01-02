@@ -295,26 +295,29 @@ pub(super) fn describe(b: &Batch, undo: bool) -> String {
             if b.failures.len() > 1 {
                 msg.push(format!("另有 {} 項未移動。", b.failures.len() - 1));
             }
-            if b.failures.iter().any(|e| {
-                e.discarded
-                    && !matches!(
-                        e.reason,
-                        crate::file_ops::Error::Missing | crate::file_ops::Error::Changed
-                    )
-            }) {
-                msg.push("無法復原，無法回收的複本仍留在原處。".into());
-            }
         }
         if lost > 0 {
-            msg.push(format!("已移除 {lost} 項失效紀錄。"))
+            // 紀錄失效只表示不能再操作，不能證明複本現在的位置。
+            msg.push(format!(
+                "已移除 {lost} 項失效紀錄{}。",
+                if undo && !b.restoring {
+                    "，無法再透過操作紀錄回收或復原，請檢查複本位置"
+                } else {
+                    ""
+                }
+            ))
         }
     }
     if let Some(i) = &b.uncertain {
+        // 只在移入時發生。復原方向移入的是複本，不是被複製的來源。
         msg.push(format!(
-            "『{}』已移到資源回收筒，但無法透過操作紀錄還原。剩餘 {} 項未處理。",
+            "無法確認『{}』是否已移到資源回收筒，該項無法透過操作紀錄復原或重做。請檢查{}與資源回收筒。",
             failure_name(&i.path),
-            b.skipped
-        ))
+            if undo { "複本位置" } else { "原位置" }
+        ));
+        if b.skipped > 0 {
+            msg.push(format!("其餘 {} 項未處理。", b.skipped))
+        }
     }
     msg.join("")
 }
@@ -360,7 +363,45 @@ fn copy_failure_summary() {
     assert!(text.contains("『copy-0』，容量不足") && text.contains("另有 299 項"));
     assert_eq!(text.matches("copy-").count(), 1);
     assert!(!text.contains("次要原因"));
-    assert!(text.contains("仍留在原處") && text.contains("已移除 300 項"));
+    assert!(text.contains("已移除 300 項") && text.contains("請檢查複本位置"));
+    assert!(text.contains("無法再透過操作紀錄回收或復原") && !text.contains("留在原處"));
+}
+
+/// 移入前失敗、核對不明與未處理並存時，各項各說一次，不互相套用。
+#[test]
+fn unverified_notice_with_failures() {
+    use crate::file_ops::{Error, Item, Key};
+    let item = |path: &str| Item {
+        path: path.into(),
+        folder: false,
+        key: Key(1, 1, 1),
+        proof: None,
+    };
+    let b = Batch {
+        moved: vec![item("a")],
+        failures: vec![Failure {
+            path: "x".into(),
+            reason: Error::Busy,
+            discarded: false,
+        }],
+        uncertain: Some(item("b")),
+        skipped: 2,
+        ..Default::default()
+    };
+    for (undo, key, place) in [
+        (false, "按 Ctrl+Z 可復原", "原位置"),
+        (true, "按 Ctrl+Y 可重做", "複本位置"),
+    ] {
+        assert_eq!(
+            describe(&b, undo),
+            format!(
+                "已將 1 個項目移到資源回收筒，{key}。1 個未移動。『x』，{}。\
+                 無法確認『b』是否已移到資源回收筒，該項無法透過操作紀錄復原或重做。\
+                 請檢查{place}與資源回收筒。其餘 2 項未處理。",
+                Error::Busy
+            )
+        )
+    }
 }
 
 #[test]

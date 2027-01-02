@@ -483,7 +483,9 @@ fn copy_undo_next_operation(cx: &mut TestAppContext) {
     );
     u.press("ctrl-z", false);
     assert!(
-        u.notice().contains("仍留在原處") && u.notice().contains("找不到此磁碟"),
+        u.notice().contains("『source』，找不到此磁碟")
+            && u.notice().contains(LOST)
+            && !u.notice().contains("留在原處"),
         "{}",
         u.notice()
     );
@@ -492,6 +494,197 @@ fn copy_undo_next_operation(cx: &mut TestAppContext) {
     assert!(!folder.exists());
     assert_eq!(fs::read(u.root.join("source")).unwrap(), b"original");
     assert_eq!(fs::read(src.path).unwrap(), b"original");
+}
+
+/// 複本的紀錄失效時只說紀錄的狀態，不說複本在哪裡。
+const LOST: &str = "已移除 1 項失效紀錄，無法再透過操作紀錄回收或復原，請檢查複本位置。";
+fn unknown(name: &str, place: &str) -> String {
+    format!(
+        "無法確認『{name}』是否已移到資源回收筒，該項無法透過操作紀錄復原或重做。請檢查{place}與資源回收筒。"
+    )
+}
+impl Ui<'_> {
+    /// 改名移入之後，第 n 次（從 0 起算）核對失敗。走真正的回收、紀錄與畫面提示。
+    fn fail_verify(&mut self, n: usize) {
+        let mut bin = self._temp.bin();
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        bin.0.hook = Box::new(move |at| {
+            if at == "verify" && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == n {
+                Err(crate::file_ops::Error::Denied)
+            } else {
+                Ok(())
+            }
+        });
+        self.recycler(bin)
+    }
+    fn recycler(&mut self, bin: super::Bin<super::Fake>) {
+        self.b
+            .update(self.cx, |b, cx| b.set_recycler(Arc::new(bin), cx))
+    }
+    /// 貼上暫存目錄中的同名來源，等候複製完成。
+    fn paste(&mut self, names: &[&str]) {
+        let board = Arc::new(Board::default());
+        let paths: Vec<_> = names.iter().map(|n| self._temp.file(n).path).collect();
+        put(board.as_ref(), &paths).unwrap();
+        self.b.update(self.cx, |b, cx| b.set_clipboard(board, cx));
+        self.press("ctrl-v", false);
+        let start = std::time::Instant::now();
+        while self.b.read_with(self.cx, |b, _| b.file_busy()) {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.cx.run_until_parked();
+        }
+        for n in names {
+            assert_eq!(fs::read(self.root.join(n)).unwrap(), b"original")
+        }
+    }
+    fn exists(&self, names: &[&str]) -> Vec<bool> {
+        names.iter().map(|n| self.root.join(n).exists()).collect()
+    }
+}
+
+#[gpui::test]
+fn unverified_delete(cx: &mut TestAppContext) {
+    // 單項：沒有成功項，也沒有後續，不提供快捷鍵。
+    let mut u = open(cx, &["a"]);
+    u.fail_verify(0);
+    u.keys("home delete");
+    assert_eq!(u.notice(), unknown("a", "原位置"));
+    assert_eq!(u.exists(&["a"]), [false]);
+    u.keys("ctrl-z");
+    assert_eq!(u.exists(&["a"]), [false], "不明項不在紀錄中");
+}
+#[gpui::test]
+fn unverified_delete_batch(cx: &mut TestAppContext) {
+    let names = ["a", "b", "c"];
+    let mut u = open(cx, &names);
+    u.fail_verify(1);
+    u.keys("ctrl-a delete");
+    u.click("open-approve");
+    assert_eq!(
+        u.notice(),
+        format!(
+            "已將『a』移到資源回收筒，按 Ctrl+Z 可復原。{}其餘 1 項未處理。",
+            unknown("b", "原位置")
+        )
+    );
+    assert_eq!(u.exists(&names), [false, false, true]);
+    assert_eq!(fs::read(u.root.join("c")).unwrap(), b"original");
+    u.keys("ctrl-z");
+    assert_eq!(u.notice(), "已還原『a』。");
+    assert_eq!(u.exists(&names), [true, false, true]);
+    // 重做移入時同樣核對不明。
+    u.fail_verify(0);
+    u.keys("ctrl-y");
+    assert_eq!(u.notice(), unknown("a", "原位置"));
+    u.keys("ctrl-z ctrl-y");
+    assert_eq!(u.exists(&names), [false, false, true]);
+}
+#[gpui::test]
+fn unverified_redo_keeps_the_rest(cx: &mut TestAppContext) {
+    let names = ["a", "b", "c"];
+    let mut u = open(cx, &names);
+    u.keys("ctrl-a delete");
+    u.click("open-approve");
+    u.keys("ctrl-z");
+    assert_eq!(u.exists(&names), [true; 3]);
+    u.fail_verify(1);
+    u.keys("ctrl-y");
+    assert_eq!(
+        u.notice(),
+        format!(
+            "已重做，將『a』移到資源回收筒，按 Ctrl+Z 可復原。{}其餘 1 項未處理。",
+            unknown("b", "原位置")
+        )
+    );
+    assert_eq!(u.exists(&names), [false, false, true]);
+    u.keys("ctrl-y");
+    assert_eq!(
+        u.notice(),
+        "已重做，將『c』移到資源回收筒，按 Ctrl+Z 可復原。"
+    );
+    u.keys("ctrl-z");
+    assert_eq!(u.exists(&names), [true, false, true]);
+}
+#[gpui::test]
+fn unverified_copy_undo(cx: &mut TestAppContext) {
+    let names = ["a", "b", "c"];
+    let mut u = open(cx, &[]);
+    u.paste(&["only"]);
+    u.fail_verify(0);
+    u.press("ctrl-z", false);
+    assert_eq!(u.notice(), unknown("only", "複本位置"));
+    assert_eq!(u.exists(&["only"]), [false]);
+    u.press("ctrl-y", false);
+    assert_eq!(u.exists(&["only"]), [false], "不明項不能重做");
+
+    u.paste(&names);
+    u.fail_verify(1);
+    u.press("ctrl-z", false);
+    assert_eq!(
+        u.notice(),
+        format!(
+            "已將『a』移到資源回收筒，按 Ctrl+Y 可重做。{}其餘 1 項未處理。",
+            unknown("b", "複本位置")
+        )
+    );
+    assert_eq!(u.exists(&names), [false, false, true]);
+    // 未處理的項目保留紀錄，可再試。
+    u.press("ctrl-z", false);
+    assert_eq!(u.notice(), "已將『c』移到資源回收筒，按 Ctrl+Y 可重做。");
+    u.press("ctrl-y", false);
+    assert_eq!(u.exists(&names), [true, false, true]);
+    for n in names.iter().chain(&["only"]) {
+        assert_eq!(fs::read(u._temp.0.join(n)).unwrap(), b"original", "來源")
+    }
+}
+#[gpui::test]
+fn rejected_copy_undo(cx: &mut TestAppContext) {
+    let mut u = open(cx, &[]);
+    // 複本已被刪除、被同名項目替換：紀錄失效，不說複本在哪裡。
+    for (name, replaced, reason) in [
+        ("gone", false, "找不到原項目，可能已被移動或刪除"),
+        ("swap", true, "原項目已被替換"),
+    ] {
+        u.paste(&[name]);
+        fs::rename(u.root.join(name), u._temp.0.join("aside")).unwrap();
+        if replaced {
+            fs::write(u.root.join(name), "other").unwrap()
+        }
+        u.press("ctrl-z", false);
+        assert_eq!(
+            u.notice(),
+            format!("1 個未移動。『{name}』，{reason}。{LOST}")
+        );
+        assert_eq!(u.exists(&[name]), [replaced]);
+        if replaced {
+            assert_eq!(fs::read(u.root.join(name)).unwrap(), b"other")
+        }
+    }
+    // 可重試與失效混合，失效數只計已移出紀錄的項目。
+    u.paste(&["big", "busy"]);
+    fs::write(u.root.join("big"), [0; 110]).unwrap();
+    let locked = super::super::open(&u.root.join("busy"), super::FILE_GENERIC_READ.0).unwrap();
+    u.press("ctrl-z", false);
+    let text = u.notice();
+    assert!(
+        text.starts_with("2 個未移動。『big』，項目大小") && text.ends_with(LOST),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Ctrl") && !text.contains("留在原處"),
+        "{text}"
+    );
+    // 只剩可重試的項目，不說紀錄已移除。
+    u.press("ctrl-z", false);
+    assert_eq!(
+        u.notice(),
+        "1 個未移動。『busy』，項目使用中，請關閉使用它的程式後再試。"
+    );
+    drop(locked);
+    u.press("ctrl-z", false);
+    assert_eq!(u.notice(), "已將『busy』移到資源回收筒，按 Ctrl+Y 可重做。");
+    assert_eq!(u.exists(&["big", "busy"]), [true, false]);
 }
 
 #[gpui::test]
